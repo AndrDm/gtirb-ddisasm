@@ -1,6 +1,6 @@
 # gtirb suite for Windows x64
 
-Builds the osadchi forks of **gtirb**, **souffle**, **gtirb-pprinter**, **ddisasm** and **gtirb-compare** from source with Visual Studio 2026 (x64, Release) and puts all executables and DLLs into `bin\release`.
+Builds the osadchi forks of **[gtirb](https://github.com/osadchi/gtirb)**, **[souffle](https://github.com/osadchi/souffle)**, **[gtirb-pprinter](https://github.com/osadchi/gtirb-pprinter)**, **[ddisasm](https://github.com/osadchi/gtirb-ddisasm)** and **[gtirb-compare](https://github.com/osadchi/gtirb-compare)** from source with Visual Studio 2026 (x64, Release) and puts all executables and DLLs into `bin\release`.
 
 | Tool | Purpose |
 |---|---|
