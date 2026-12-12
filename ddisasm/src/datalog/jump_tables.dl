@@ -1,0 +1,145 @@
+//===- jump_tables.dl ---------------------------------------*- datalog -*-===//
+//
+//  Copyright (C) 2019-2022 GrammaTech, Inc.
+//
+//  This code is licensed under the GNU Affero General Public License
+//  as published by the Free Software Foundation, either version 3 of
+//  the License, or (at your option) any later version. See the
+//  LICENSE.txt file in the project root for license terms or visit
+//  https://www.gnu.org/licenses/agpl.txt.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+//  GNU Affero General Public License for more details.
+//
+//  This project is sponsored by the Office of Naval Research, One Liberty
+//  Center, 875 N. Randolph Street, Arlington, VA 22203 under contract #
+//  N68335-17-C-0700.  The content of the information does not necessarily
+//  reflect the position or policy of the Government and no official
+//  endorsement should be inferred.
+//
+//===----------------------------------------------------------------------===//
+/**
+This module defines common relations for jump tables.
+*/
+
+/**
+A candidate entry in a jump table (may contain absolute or relative addresses)
+
+Calculated prior to code inference.
+
+Attributes:
+
+* EA: The address of the instruction from which the jump occurs.
+* DataEA: The address at which the actual data entry of the jump table resides.
+* DataSize: The size of the jump table entry
+* TargetEA: The target of the jump.
+*/
+.decl jump_table_candidate(EA:address,DataEA:address,DataSize:unsigned,TargetEA:address)
+
+// Fallback rule for architectures where this is unused.
+jump_table_candidate(0,0,0,0):-
+    false.
+
+/**
+A jump table data entry is overlapped by code
+*/
+.decl invalid_jump_table_candidate(DataEA:address,DataSize:unsigned)
+
+invalid_jump_table_candidate(DataEA,DataSize):-
+    max_instruction_size(MaxInstSize),
+    // query instructions that may overlap
+    jump_table_candidate(_,DataEA,DataSize,_),
+    arch.instruction_at(EA,Inst),
+    DataEA - MaxInstSize < EA, EA < DataEA + DataSize,
+    // confirm code
+    code(Inst),
+    // confirm overlap
+    instruction(Inst,InstSize,_,_,_,_,_,_,_,_),
+    DataEA < EA + InstSize.
+
+/**
+Subset of jump_table_candidate that appears to be valid after code inference.
+
+Attributes:
+
+* EA: The address of the instruction from which the jump occurs.
+* DataEA: The address at which the actual data entry of the jump table resides.
+* TargetEA: The target of the jump.
+*/
+.decl jump_table_candidate_refined(EA:address,DataEA:address,TargetEA:address)
+
+jump_table_candidate_refined(EA,EntryAddr,TargetAddr):-
+    jump_table_candidate(EA,_,_,_),
+    code(EA),
+    EntryAddr = min EntryAddr : {
+        jump_table_candidate(EA,EntryAddr,_,_)
+    },
+    jump_table_candidate(EA,EntryAddr,EntrySize,TargetAddr),
+    code(TargetAddr),
+    !invalid_jump_table_candidate(EntryAddr,EntrySize).
+
+jump_table_candidate_refined(EA,NextEntryAddr,TargetAddr):-
+    jump_table_candidate_refined(EA,EntryAddr,_),
+    jump_table_candidate(EA,EntryAddr,EntrySize,_),
+    NextEntryAddr = EntryAddr + EntrySize,
+    jump_table_candidate(EA,NextEntryAddr,EntrySize,TargetAddr),
+    code(TargetAddr),
+    !invalid_jump_table_candidate(NextEntryAddr,EntrySize).
+
+/**
+CFG edges formed by jump tables using the best available information during
+value analysis.
+
+Attributes:
+
+* EA: address where the jump occurs
+* Dest: a potential destintation address
+*/
+.decl jump_table_target(EA:address,Dest:address)
+
+// A computed-jump edge supplied by an analyzer is already the final CFG fact.
+// Seed it before the mutually-recursive value/use-def SCC runs instead of
+// rediscovering one target per global fixed-point iteration.  Requiring code
+// at both ends keeps data xrefs and computed calls out of the CFG.
+jump_table_target(EA,Dest):-
+    analyzer_computed_jump_target(EA,Dest),
+    code(EA),
+    code(Dest).
+
+jump_table_target(EA,Dest):-
+    jump_table_candidate_refined(EA,_,Dest).
+
+// Materialize bounded table positions before resolving their targets.  Keeping
+// range generation and code-target validation in one rule lets the generic
+// planner place code(Dest) before Dest is calculated, producing a full scan of
+// all code blocks for every table position.
+.decl bounded_relative_jump_table_position(
+    EA_jump:address,
+    EntryEA:address,
+    TableStart:address,
+    Size:unsigned,
+    Reference:address,
+    Scale:number
+)
+
+bounded_relative_jump_table_position(EA,EntryEA,TableStart,Size,Reference,Scale):-
+    !binary_isa("ARM"),
+    jump_table_start(EA,Size,TableStart,Reference,Scale),
+    jump_table_max(TableStart,TableEnd),
+    EntryEA = range(TableStart,TableEnd+Size,Size),
+    !symbol(EntryEA,_,_,_,_,_,_,_,_),
+    data_segment(BegData,EndData),
+    BegData <= TableStart,
+    EntryEA+Size <= EndData.
+
+// Feed bounded relative tables into value analysis in one batch.  Using the
+// recursively propagated relative_jump_table_entry_candidate here advances a
+// table by one element per *global* use-def/value-analysis iteration.  The
+// exact prefix/truncation relation is still computed downstream for final
+// symbolization; this rule only supplies the bounded CFG targets needed by
+// value analysis.
+jump_table_target(EA,Dest):-
+    bounded_relative_jump_table_position(EA,EntryEA,TableStart,Size,Reference,Scale),
+    relative_jump_table_entry_target(EntryEA,TableStart,Size,Reference,Dest,Scale).

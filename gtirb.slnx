@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Solution>
+	<Configurations>
+		<BuildType Name="Debug"/>
+		<BuildType Name="Release"/>
+		<BuildType Name="MinSizeRel"/>
+		<BuildType Name="RelWithDebInfo"/>
+		<Platform Name="x64"/>
+	</Configurations>
+	<Project Path="build\ALL_BUILD.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="a8ec179c-dc6c-38b8-8d51-b4003d32ee50" DefaultStartup="true">
+		<BuildDependency Project="build\ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="build\collect.vcxproj"/>
+		<BuildDependency Project="build\compare.vcxproj"/>
+		<BuildDependency Project="build\ddisasm.vcxproj"/>
+		<BuildDependency Project="build\gtirb.vcxproj"/>
+		<BuildDependency Project="build\pprinter.vcxproj"/>
+		<BuildDependency Project="build\souffle.vcxproj"/>
+		<Build Solution="Debug|*" Project="false"/>
+		<Build Solution="Release|*" Project="false"/>
+		<Build Solution="MinSizeRel|*" Project="false"/>
+		<Build Solution="RelWithDebInfo|*" Project="false"/>
+	</Project>
+	<Project Path="build\ZERO_CHECK.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="6a4f4dbd-8fab-3916-bb7d-a32155fcff1e"/>
+	<Project Path="build\collect.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="679a7bb0-58b5-3323-8d33-73a68e183cf4">
+		<BuildDependency Project="build\ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="build\compare.vcxproj"/>
+		<BuildDependency Project="build\ddisasm.vcxproj"/>
+		<BuildDependency Project="build\gtirb.vcxproj"/>
+		<BuildDependency Project="build\pprinter.vcxproj"/>
+		<BuildDependency Project="build\souffle.vcxproj"/>
+	</Project>
+	<Project Path="build\compare.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="be3433fd-a325-3193-9b91-9977d85f42af">
+		<BuildDependency Project="build\ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="build\gtirb.vcxproj"/>
+	</Project>
+	<Project Path="build\ddisasm.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="7d54bfd1-5d61-37f3-a64f-7236ab096b6f">
+		<BuildDependency Project="build\ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="build\gtirb.vcxproj"/>
+		<BuildDependency Project="build\pprinter.vcxproj"/>
+		<BuildDependency Project="build\souffle.vcxproj"/>
+	</Project>
+	<Project Path="build\gtirb.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="92e9b5cf-f76d-3519-b73d-bf45ef4fdc9c">
+		<BuildDependency Project="build\ZERO_CHECK.vcxproj"/>
+	</Project>
+	<Project Path="build\pprinter.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="1fa0d87e-4b91-386d-bb0a-995c6844de09">
+		<BuildDependency Project="build\ZERO_CHECK.vcxproj"/>
+		<BuildDependency Project="build\gtirb.vcxproj"/>
+	</Project>
+	<Project Path="build\souffle.vcxproj" Type="8bc9ceb8-8b4a-11d0-8d11-00a0c91bc942" Id="87ad0401-baa6-3d3b-b429-0263fd9b2bc5">
+		<BuildDependency Project="build\ZERO_CHECK.vcxproj"/>
+	</Project>
+</Solution>

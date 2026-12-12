@@ -1,0 +1,454 @@
+//===- cfg.dl ----------------------------------------*- datalog -*-===//
+//
+//  Copyright (C) 2019 GrammaTech, Inc.
+//
+//  This code is licensed under the GNU Affero General Public License
+//  as published by the Free Software Foundation, either version 3 of
+//  the License, or (at your option) any later version. See the
+//  LICENSE.txt file in the project root for license terms or visit
+//  https://www.gnu.org/licenses/agpl.txt.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+//  GNU Affero General Public License for more details.
+//
+//  This project is sponsored by the Office of Naval Research, One Liberty
+//  Center, 875 N. Randolph Street, Arlington, VA 22203 under contract #
+//  N68335-17-C-0700.  The content of the information does not necessarily
+//  reflect the position or policy of the Government and no official
+//  endorsement should be inferred.
+//
+//===----------------------------------------------------------------------===//
+/**
+This module generates the control flow graph of the disassembled code
+*/
+
+/**
+This predicate specifies a CFG edge between two locations in the binary.
+*/
+.decl cfg_edge(src:address,dest:address,conditional:symbol,indirect:symbol,type:symbol)
+.output cfg_edge
+
+/**
+This predicate specifies CFG edges from `src` to a Top proxy block
+to model calls or jumps whose destination is unknown.
+This is optimistic, if at least one target of a jump/call is known,
+the edge to the proxy block will not be generated.
+*/
+.decl cfg_edge_to_top(src:address,conditional:symbol,type:symbol)
+.output cfg_edge_to_top
+
+/**
+ This predicate specifies CFG edges whose destination is an external symbol.
+ */
+.decl cfg_edge_to_symbol(src:address,Symbol:symbol,conditional:symbol,indirect:symbol,type:symbol)
+.output cfg_edge_to_symbol
+
+/////////////////////////////////////////////////////////////////////////////////
+/**
+The jump at address `Src` might access the jump table
+entry at address `Memory`.
+*/
+.decl jump_table(Src:address,Memory:address)
+
+//use the data access pattern
+jump_table(EA,Initial_memory):-
+    code(EA),
+    indirect_jump(EA),
+    arch.pointer_size(Pt_size),
+    data_access_pattern(Initial_memory,Pt_size,as(Pt_size,number),EA),
+    symbolic_data(Initial_memory,Pt_size,Dest_block),
+    refined_block(Dest_block).
+
+//use just the constant in the jump
+jump_table(EA,Initial_memory):-
+    code(EA),
+    indirect_jump(EA),
+    symbolic_operand(EA,1,Initial_memory,"data"),
+    data_access(EA,1,_,RegBase,RegIndex,_,_,_),
+    (
+        RegBase != "NONE",
+        !arch.pc_reg(RegBase),
+        UNUSED(RegIndex)
+        ;
+        RegIndex != "NONE",
+        !arch.pc_reg(RegIndex),
+        UNUSED(RegBase)
+    ),
+    arch.pointer_size(Pt_size),
+    symbolic_data(Initial_memory,Pt_size,Dest_block),
+    refined_block(Dest_block).
+
+jump_table(EA,Memory+Pt_size):-
+    jump_table(EA,Memory),
+    arch.pointer_size(Pt_size),
+    symbolic_data(Memory+Pt_size,Pt_size,Dest_block),
+    refined_block(Dest_block),
+    !data_access_pattern(Memory+Pt_size,_,_,_).
+
+// we have another access to the same table (the access can be before or after)
+jump_table(EA,Memory+Pt_size):-
+    jump_table(EA,Memory),
+    arch.pointer_size(Pt_size),
+    symbolic_data(Memory,Pt_size,Content_prev),
+    symbolic_data(Memory+Pt_size,Pt_size,Content_next),
+    refined_block(Content_next),
+    data_access_pattern(Memory+Pt_size,Pt_size,as(Pt_size,number),EA),
+    (
+        EA < Content_prev,
+        EA < Content_next
+        ;
+        EA > Content_prev,
+        EA > Content_next
+    ).
+
+/**
+ This predicate represents known targets of indirect jumps
+ or calls. `EA` is the address of the jump or call instruction and `Dest`
+is the destination address. Type can be "branch" or "call".
+ */
+.decl resolved_transfer(EA:address,Dest:address,Type:symbol)
+
+resolved_transfer(EA,Dest,"branch"):-
+    jump_table(EA,Memory),
+    code(EA),
+    symbolic_data(Memory,_,Dest),
+    !symbolic_expr_from_relocation(Memory,_,_,_,_),
+    refined_block(Dest).
+
+// Symbol-Symbol jump tables
+resolved_transfer(EA,Dest,EdgeType):-
+    jump_table_start(EA,Size,TableStart,_,_),
+    // jump_table_start can refer to call instructions too
+    (
+        arch.jump(EA),
+        EdgeType="branch"
+        ;
+        arch.call(EA,_),
+        EdgeType="call"
+    ),
+    relative_jump_table_entry(_,TableStart,Size,_,Dest,_,_).
+
+resolved_transfer(EA,Dest,"branch"):-
+    jump_table_candidate_refined(EA,_,Dest).
+
+
+// Indirect jumps/calls where we know which data we are accessing
+resolved_transfer(EA,Dest,Type):-
+    arch.pointer_size(PtrSize),
+    (
+        indirect_jump(EA), Type = "branch"
+        ;
+        indirect_call(EA), Type = "call"
+    ),
+    !plt_entry(EA,_),
+    data_access_pattern_candidate_refined(DataPointer,PtrSize,0,EA),
+    (
+        symbolic_data(DataPointer,_,Dest),
+        !symbolic_expr_from_relocation(DataPointer,_,_,_,_)
+        ;
+        symbolic_expr_from_relocation(DataPointer, _, Symbol, _, Dest),
+        defined_symbol(_,_,_,_,_,_,_,_,Symbol)
+    ),
+    code(Dest).
+
+// Register jumps/calls where we know the value of the register
+resolved_transfer(EA,DestAddr,Type):-
+    (
+        reg_jump(EA,Reg), Type = "branch"
+        ;
+        reg_call(EA,Reg), Type = "call"
+    ),
+    !plt_entry(EA,_),
+    reg_def_use.def_used(EA_def,Reg,EA,_),
+    value_reg(EA_def,Reg,_,"NONE",_,Dest,_),
+    DestAddr = as(Dest,address),
+    code(DestAddr).
+
+resolved_transfer(EA,DestAddr, "branch"):-
+    plt_entry(EA,Function),
+    defined_symbol(DestAddr,_,_,_,_,SectIndex,_,_,Function),
+    SectIndex != 0.
+
+/**
+This predicates represent known targets of indirect jumps or calls
+that refer to external symbols. It is similar to `resolved_transfer`
+but its target is not an address but a symbol.
+'Type' can be "branch" or "call".
+*/
+.decl resolved_transfer_to_symbol(EA:address,Symbol:symbol,Type:symbol)
+
+/**
+Auxiliary predicate of `resolved_transfer_to_symbol` that captures
+a pointer at address 'DataPointer' that refers to the external symbol
+'Symbol'.
+*/
+.decl pointer_to_external_symbol(DataPointer:address,Symbol:symbol)
+
+pointer_to_external_symbol(DataPointer,Symbol):-
+    symbolic_expr(DataPointer,_,Symbol,0),
+    !inferred_symbol(_,Symbol,_,_,_,_),
+    !defined_symbol(_,_,_,_,_,_,_,_,Symbol).
+
+// We don't generate `symbolic_expr` for entries in the IAT
+// so we have to consider these separately
+pointer_to_external_symbol(DataPointer,Symbol):-
+    pe_import_entry(DataPointer,_,Symbol,_).
+
+
+// Indirect jumps/calls where we know which data is accessed
+// and that data element has a symbolic expression pointing
+// to an external symbol
+resolved_transfer_to_symbol(EA,Symbol,Type):-
+    arch.pointer_size(PtrSize),
+    (
+        indirect_jump(EA), Type = "branch"
+        ;
+        indirect_call(EA), Type = "call"
+    ),
+    data_access_pattern_candidate_refined(DataPointer,PtrSize,0,EA),
+    pointer_to_external_symbol(DataPointer,Symbol).
+
+
+// Register jump/call where the register is loaded
+// from a known data address and the data element
+// has a symbolic expression pointing to an external symbol
+resolved_transfer_to_symbol(EA,Symbol,Type):-
+    (
+        reg_jump(EA,Reg), Type = "branch"
+        ;
+        reg_call(EA,Reg), Type = "call"
+    ),
+    reg_def_use.def_used(EA_def,Reg,EA,_),
+    arch.load(EA_def,_,_,Reg,_,_,_,_),
+    arch.pointer_size(PtrSize),
+    data_access_pattern_candidate_refined(DataPointer,PtrSize,0,EA_def),
+    pointer_to_external_symbol(DataPointer,Symbol).
+
+resolved_transfer_to_symbol(EA,Function, "branch"):-
+    plt_entry(EA,Function),
+    symbol(_,_,_,_,_,SectIndex,_,_,Function),
+    SectIndex = 0.
+
+//////////////////////////////////////////////////////////////////////////////
+// edge creation
+
+cfg_edge(Src,Dest,Conditional,"false","fallthrough"):-
+    refined_block_control_instruction(Src,EA),
+    may_fallthrough(EA,Dest),
+    !no_return_call_propagated(EA,_),
+    !nop_block(Src),
+    code_in_refined_block(Dest,Dest),
+    // Do not cross a section boundary
+    block_information(Src,_,_,End),
+    !loaded_section(_,End,_),
+    // Assume no fallthrough edge from one plt block to another.
+    !plt_block(Src,_),
+    (
+        !arch.conditional(EA,_),
+        Conditional = "false"
+        ;
+        arch.conditional(EA,_),
+        !arch.jump(EA),
+        Conditional = "false"
+        ;
+        arch.jump(EA),
+        arch.conditional(EA,_),
+        Conditional = "true"
+    ).
+
+cfg_edge(Src,Dest,"false","false","fallthrough"):-
+    cfg_edge(_,Src,_,_,_),
+    nop_block(Src),
+    refined_block_control_instruction(Src,EA),
+    may_fallthrough(EA,Dest),
+    code_in_refined_block(Dest,Dest),
+    // Do not cross a section boundary
+    block_information(Src,_,_,End),
+    !loaded_section(_,End,_).
+
+
+cfg_edge(Src,Dest,Conditional,Indirect,Type):-
+    refined_block_control_instruction(Src,EA),
+    (
+        direct_jump(EA,Dest),
+        Type="branch",
+        Indirect = "false"
+        ;
+        direct_call(EA,Dest),
+        !pc_load_call(EA,_),
+        Type = "call",
+        Indirect = "false"
+        ;
+        resolved_transfer(EA,Dest,Type), Indirect = "true"
+    ),
+    refined_block(Dest),
+    (
+        !arch.conditional(EA,_),Conditional = "false";
+        arch.conditional(EA,_),Conditional = "true"
+    ).
+
+// Return edges are necessarily an over-approximation: a static CFG does not
+// know which invocation produced a particular return.  The generic rule used
+// to connect every call continuation to every RET in the inferred function.
+// A large PE64 function therefore produced the Cartesian product of thousands
+// of continuations and return blocks.  Native PE unwind ranges provide a much
+// tighter procedure boundary without changing public function/block metadata.
+
+.decl cfg_call_target(Block:address)
+
+cfg_call_target(Dest):-
+    refined_block_control_instruction(_,EA),
+    direct_call(EA,Dest),
+    !pc_load_call(EA,_),
+    refined_block(Dest).
+
+cfg_call_target(Dest):-
+    refined_block_control_instruction(_,EA),
+    resolved_transfer(EA,Dest,"call"),
+    refined_block(Dest).
+
+.decl cfg_function_return(Block:address,Function:address,Conditional:symbol)
+
+cfg_function_return(Block,Function,"false"):-
+    function_inference.in_function(Block,Function),
+    refined_block_control_instruction(Block,Insn),
+    unconditional_return(Insn).
+
+cfg_function_return(Block,Function,"true"):-
+    function_inference.in_function(Block,Function),
+    refined_block_control_instruction(Block,Insn),
+    conditional_return(Insn).
+
+// Only call targets and return blocks need an interval lookup.  IMAGE_RUNTIME_
+// FUNCTION_ENTRY records are ordered, non-overlapping half-open ranges; choose
+// the last range beginning at or before the block and then validate its end.
+// This is the standard predecessor interval lookup, not an address heuristic.
+.decl cfg_runtime_lookup_address(EA:address)
+
+cfg_runtime_lookup_address(EA):-
+    cfg_call_target(EA).
+
+cfg_runtime_lookup_address(EA):-
+    cfg_function_return(EA,_,_).
+
+.decl cfg_runtime_range(EA:address,Begin:address,End:address)
+
+// Resolve the predecessor runtime-function start independently. If the
+// aggregate and the End lookup share one rule, Souffle may enumerate every
+// runtime-function End for every queried address before applying the max.
+.decl cfg_runtime_begin(EA:address,Begin:address)
+
+cfg_runtime_begin(EA,Begin):-
+    cfg_runtime_lookup_address(EA),
+    Begin = max Candidate : {
+        pe_runtime_function(Candidate,_),
+        Candidate <= EA
+    }.
+
+cfg_runtime_range(EA,Begin,End):-
+    cfg_runtime_begin(EA,Begin),
+    pe_runtime_function(Begin,End),
+    EA < End.
+
+.decl cfg_has_runtime_range(EA:address)
+
+cfg_has_runtime_range(EA):-
+    cfg_runtime_range(EA,_,_).
+
+.decl cfg_call_continuation(Target:address,Next:address,Function:address)
+
+cfg_call_continuation(Target,Next,Function):-
+    cfg_edge(Caller,Target,_,_,"call"),
+    cfg_edge(Caller,Next,_,_,"fallthrough"),
+    function_inference.in_function(Target,Function).
+
+// Precise PE64 case: the callee target and RET must belong to the same native
+// unwind range.  Keep the inferred-function condition as well, so this rule
+// can only remove impossible generic return edges, never invent new ones.
+cfg_edge(ReturnBlock,NextBlock,Conditional,"false","return"):-
+    cfg_call_continuation(Block,NextBlock,FunctionEntry),
+    cfg_runtime_range(Block,RuntimeBegin,RuntimeEnd),
+    cfg_function_return(ReturnBlock,FunctionEntry,Conditional),
+    cfg_runtime_range(ReturnBlock,RuntimeBegin,RuntimeEnd).
+
+// Conservative fallback for formats without PE64 unwind data, or for callees
+// which have no valid runtime-function entry.  This preserves the historical
+// ddisasm behavior outside the structurally proven case above.
+cfg_edge(ReturnBlock,NextBlock,Conditional,"false","return"):-
+    cfg_call_continuation(Block,NextBlock,FunctionEntry),
+    !cfg_has_runtime_range(Block),
+    cfg_function_return(ReturnBlock,FunctionEntry,Conditional).
+
+// A mapped callee can still contain a hand-written/unwind-less return block.
+// Retain that old candidate rather than dropping information on malformed or
+// mixed code.  In normal PE64 code this is a small fallback set.
+cfg_edge(ReturnBlock,NextBlock,Conditional,"false","return"):-
+    cfg_call_continuation(Block,NextBlock,FunctionEntry),
+    cfg_has_runtime_range(Block),
+    cfg_function_return(ReturnBlock,FunctionEntry,Conditional),
+    !cfg_has_runtime_range(ReturnBlock).
+
+// Direct calls or jumps to external functions
+// This will typically happen in object files.
+cfg_edge_to_symbol(Src,Symbol,Conditional,"false",EdgeType):-
+    refined_block_control_instruction(Src,EA),
+    (
+        arch.jump(EA),
+        EdgeType="branch"
+        ;
+        arch.call(EA,_),
+        EdgeType="call"
+    ),
+    instruction_immediate_offset(EA,_,Offset,_),
+    (
+        !arch.conditional(EA,_),Conditional = "false";
+        arch.conditional(EA,_),Conditional = "true"
+    ),
+    Rel = EA+Offset,
+    // Note: This pointer is part of the instruction.
+    pointer_to_external_symbol(Rel,Symbol).
+
+// Calls or jumps to external functions
+// through indirect pointer
+cfg_edge_to_symbol(Src,Symbol,Conditional,"true",EdgeType):-
+    refined_block_control_instruction(Src,EA),
+    resolved_transfer_to_symbol(EA,Symbol,EdgeType),
+    (
+        !arch.conditional(EA,_),Conditional = "false";
+        arch.conditional(EA,_),Conditional = "true"
+    ).
+
+
+// Undefined edges
+cfg_edge_to_top(Src,Conditional,"branch"):-
+    refined_block_control_instruction(Src,EA),
+    (
+        reg_jump(EA,_);
+        indirect_jump(EA)
+    ),
+    !resolved_transfer(EA,_,"branch"),
+    !resolved_transfer_to_symbol(EA,_,"branch"),
+    (
+        unconditional_jump(EA), Conditional = "false";
+        conditional_jump(EA), Conditional = "true"
+    ).
+
+cfg_edge_to_top(Src,"false","call"):-
+    refined_block_control_instruction(Src,EA),
+    (
+        reg_call(EA,_);
+        indirect_call(EA)
+    ),
+    !resolved_transfer(EA,_,"call"),
+    !resolved_transfer_to_symbol(EA,_,"call").
+
+// a return to top if no other return exists
+cfg_edge_to_top(Src,Conditional,"return"):-
+    refined_block_control_instruction(Src,Insn),
+    (
+        unconditional_return(Insn), Conditional = "false";
+        conditional_return(Insn), Conditional = "true"
+    ),
+    !cfg_edge(Src,_,_,_,"return").

@@ -1,0 +1,338 @@
+platform: Linux
+
+default: &default
+  path: examples
+  binary: ex
+
+  # Compilation configuration.
+  build: &default-build
+    c: ["gcc", "clang"]
+    cpp: ["g++", "clang++"]
+    optimizations: ["-O0", "-O1", "-O2", "-O3", "-Os"]
+    flags: ["-m32", "-fno-pie", "-no-pie"]
+
+  # Test configuration.
+  test: &default-test
+    wrapper: null
+    strip_exe: "strip"
+    strip: false
+    skip: false
+    cfg_checks:
+      - unreachable
+      - unresolved_branch
+      - cfg_empty
+      - main_is_code
+      - decode_mode_matches_arch
+      - outgoing_edges
+      - edge_instruction_group
+      - cfg_completeness
+      - dangling_auxdata
+
+cpp: &default-cpp
+  <<: *default
+  test:
+    <<: *default-test
+    # Don't run all CFG checks on CPP binaries
+    cfg_checks:
+    #  - unreachable
+    #  - unresolved_branch
+      - cfg_empty
+      - main_is_code
+      - decode_mode_matches_arch
+      - outgoing_edges
+      - edge_instruction_group
+      - cfg_completeness
+
+position-independent: &position-independent
+  <<: *default
+
+  # Compilation configuration.
+  build:
+    c: ["gcc", "clang"]
+    cpp: ["g++", "clang++"]
+    optimizations: ["-O0", "-O1", "-O2", "-O3", "-Os"]
+    flags: ["-m32", "-fpie"]
+
+strip: &strip
+  test:
+    strip_exe: "strip"
+    strip: true
+
+position-independent-cpp: &position-independent-cpp
+  <<: *position-independent
+  test:
+    <<: *default-test
+    # Don't run all CFG checks on CPP binaries
+    cfg_checks:
+    # - unreachable
+    # - unresolved_branch
+      - cfg_empty
+      - main_is_code
+      - decode_mode_matches_arch
+      - outgoing_edges
+      - edge_instruction_group
+      - cfg_completeness
+
+assembly-position-independent: &assembly-position-independent
+  <<: *position-independent
+  path: examples/x86_32_asm_examples
+  build:
+    c: ["gcc"]
+    cpp: ["g++"]
+    flags: ["-m32", "-fpie"]
+    optimizations: [""]
+
+tests:
+  # ----------------------------------------------------------------------------
+  # Small C and C++ examples.
+  # ----------------------------------------------------------------------------
+  - name: ex1
+    <<: *default
+
+  - name: ex_confusing_data
+    <<: *default
+
+  - name: ex_copy_relo
+    <<: *default
+
+  - name: ex_exceptions1
+    <<: *default-cpp
+
+  - name: ex_exceptions2
+    <<: *default-cpp
+
+  - name: ex_exceptions3
+    <<: *default-cpp
+
+  - name: ex_exceptions4
+    <<: *default-cpp
+
+  - name: ex_false_pointer_array
+    <<: *default
+
+  - name: ex_float
+    <<: *default
+
+  - name: ex_fprintf
+    <<: *default
+
+  - name: ex_getoptlong
+    <<: *default
+
+  - name: ex_init_array
+    <<: *default-cpp
+    build:
+      <<: *default-build
+      # Testing one version is enough.
+      optimizations: ["-O0"]
+
+  - name: ex_memberPointer
+    <<: *default-cpp
+
+  - name: ex_noreturn
+    <<: *default
+    test:
+      <<: *default-test
+      # noreturn may result in unreachable code.
+      cfg_checks: []
+
+  - name: ex_pointerReattribution
+    <<: *default
+
+  - name: ex_pointerReattribution3
+    <<: *default
+
+  - name: ex_stat
+    <<: *default
+
+  - name: ex_struct
+    <<: *default
+
+  - name: ex_switch
+    <<: *default
+
+  - name: ex_uninitialized_data
+    <<: *default
+
+  - name: ex_virtualDispatch
+    <<: *default-cpp
+
+  - name: ex_thread_local
+    <<: *default
+
+  - name: ex_threads
+    <<: *default-cpp
+
+  - name: ex_call_once
+    <<: *default-cpp
+
+  # ----------------------------------------------------------------------------
+  # Small C and C++ examples.  (position independent code)
+  # ----------------------------------------------------------------------------
+  - name: ex1
+    <<: *position-independent
+
+  - name: ex_2modulesPIC
+    <<: *position-independent
+
+  - name: ex_confusing_data
+    <<: *position-independent
+
+  - name: ex_exceptions1
+    <<: *position-independent-cpp
+
+  - name: ex_exceptions2
+    <<: *position-independent-cpp
+
+  - name: ex_exceptions3
+    <<: *position-independent-cpp
+
+  - name: ex_exceptions4
+    <<: *position-independent-cpp
+
+  - name: ex_false_pointer_array
+    <<: *position-independent
+    test:
+      <<: *default-test
+      # TODO: Refine computation of indirect edges.
+      # The access to the GOT entry is computed in a couple of steps.
+      cfg_checks:
+      # - unreachable
+      # - unresolved_branch
+        - cfg_empty
+        - main_is_code
+        - decode_mode_matches_arch
+        - outgoing_edges
+        - edge_instruction_group
+        - cfg_completeness
+
+  - name: ex_float
+    <<: *position-independent
+
+  - name: ex_fprintf
+    <<: *position-independent
+
+  - name: ex_getoptlong
+    <<: *position-independent
+
+  - name: ex_memberPointer
+    <<: *position-independent-cpp
+
+  - name: ex_noreturn
+    <<: *position-independent
+
+  - name: ex_pointerReattribution
+    <<: *position-independent
+
+  - name: ex_pointerReattribution3
+    <<: *position-independent
+
+  - name: ex_stat
+    <<: *position-independent
+
+  - name: ex_struct
+    <<: *position-independent
+
+  - name: ex_switch
+    <<: *position-independent
+
+    build:
+      c: ["gcc", "clang"]
+      cpp: ["g++", "clang++"]
+      # clang Os still fails
+      optimizations: ["-O0", "-O1", "-O2", "-O3"]
+      flags: ["-m32", "-fpie"]
+
+  - name: ex_uninitialized_data
+    <<: *position-independent
+
+  - name: ex_virtualDispatch
+    <<: *position-independent-cpp
+
+  - name: ex_thread_local
+    <<: *position-independent
+
+  - name: ex_threads
+    <<: *position-independent-cpp
+
+  - name: ex_call_once
+    <<: *position-independent-cpp
+
+  - name: ex_dynamic_tls
+    <<: *position-independent
+    binary: fun.so
+
+  - name: ex_dynamic_tls
+    <<: *position-independent
+    binary: fun_initial_exec.so
+
+  - name: ex_dynamic_tls
+    <<: *default
+    binary: fun.so
+    build:
+      <<: *default-build
+      c: ["gcc"]
+      cpp: ["g++"]
+      flags: ["-mtls-dialect=gnu2"]
+    test:
+      <<: *default-test
+      # TODO: Revise TLS-related cfg edges
+      cfg_checks:
+        # - unreachable
+        #- unresolved_branch
+        - cfg_empty
+        - main_is_code
+        - decode_mode_matches_arch
+        - outgoing_edges
+        - edge_instruction_group
+        #- cfg_completeness
+
+  - name: ex_dynamic_tls2
+    <<: *position-independent
+    binary: fun.so
+
+  - name: ex_dyn_library2
+    <<: *position-independent
+    binary: fun.so
+
+  - name: ex_symbol_selection
+    <<: *position-independent
+    binary: fun.so
+
+  # ----------------------------------------------------------------------------
+  # Small C and C++ examples. (stripped)
+  # ----------------------------------------------------------------------------
+  - name: ex1
+    <<: *default
+    <<: *strip
+
+  - name: ex1
+    <<: *position-independent
+    <<: *strip
+
+  - name: ex_dynamic_tls
+    <<: *position-independent
+    <<: *strip
+    binary: fun.so
+
+  - name: ex_dynamic_tls
+    <<: *position-independent
+    <<: *strip
+    binary: fun_initial_exec.so
+
+  - name: ex_dynamic_tls2
+    <<: *position-independent
+    <<: *strip
+    binary: fun.so
+
+  - name: ex_symbol_selection
+    <<: *position-independent
+    <<: *strip
+    binary: fun.so
+
+  # ----------------------------------------------------------------------------
+  # Assembly examples.
+  # ----------------------------------------------------------------------------
+
+  - name: ex_got_relative
+    <<: *assembly-position-independent

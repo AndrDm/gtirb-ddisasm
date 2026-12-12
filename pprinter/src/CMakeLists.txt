@@ -1,0 +1,2 @@
+add_subdirectory(gtirb_layout)
+add_subdirectory(gtirb_pprinter)

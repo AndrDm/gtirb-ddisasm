@@ -1,0 +1,1183 @@
+//===- symbolization.dl -------------------------------------*- datalog -*-===//
+//
+//  Copyright (C) 2019-2023 GrammaTech, Inc.
+//
+//  This code is licensed under the GNU Affero General Public License
+//  as published by the Free Software Foundation, either version 3 of
+//  the License, or (at your option) any later version. See the
+//  LICENSE.txt file in the project root for license terms or visit
+//  https://www.gnu.org/licenses/agpl.txt.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+//  GNU Affero General Public License for more details.
+//
+//  This project is sponsored by the Office of Naval Research, One Liberty
+//  Center, 875 N. Randolph Street, Arlington, VA 22203 under contract #
+//  N68335-17-C-0700.  The content of the information does not necessarily
+//  reflect the position or policy of the Government and no official
+//  endorsement should be inferred.
+//
+//===----------------------------------------------------------------------===//
+/**
+PE-specific rules and relations for symbolization
+*/
+
+inferred_special_symbol(0x7FFE0000,"KUSER_SHARED_DATA","LOCAL","DEFAULT","NONE","Beg"),
+moved_label_class(EA,Op_index,"KUSER_SHARED_DATA"),
+moved_displacement_candidate(EA,Op_index,Dest,0x7FFE0000,Dest-0x7FFE0000):-
+  binary_format("PE"),
+  symbolic_operand(EA,Op_index,Dest,"data"),
+  Dest > 0x7FFE0000, Dest < 0x7FFE1000.
+
+// A non-empty callback array is the PE-local proof that the existing TLS
+// directory must be reconstructed by the assembly/link round trip.  Plain CRT
+// TLS records without callbacks are recreated by the runtime libraries; making
+// their four header fields symbolic only perturbs otherwise stable GTIRB.
+.decl pe_tls_directory_with_callbacks(Beg:address,Size:unsigned)
+
+pe_tls_directory_with_callbacks(Beg,Size):-
+    binary_format("PE"),
+    pe_data_directory("TLS_TABLE",Beg,Size),
+    arch.pointer_size(PtSize),
+    Size >= 4 * PtSize + 8,
+    data_uword(Beg + 3 * PtSize,PtSize,CallbackArrayValue),
+    CallbackArray = as(CallbackArrayValue,address),
+    data_uword(CallbackArray,PtSize,FirstCallback),
+    FirstCallback != 0.
+
+// Older IA32 images can carry a valid, fully relocated TLS directory while
+// leaving the callback array empty.  The linker still needs the four absolute
+// pointer fields to remain symbolic; the callback test above is deliberately
+// retained for the existing CRT/x64 path, where unconditionally publishing
+// _tls_used would perturb otherwise stable images.
+.decl pe_ia32_relocated_tls_field(EA:address,Anchor:address,Target:address,Size:unsigned,Offset:number)
+
+pe_ia32_relocated_tls_field(EA,Target,Target,PtSize,0):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    arch.pointer_size(PtSize),
+    PtSize = 4,
+    pe_data_directory("TLS_TABLE",Beg,DirectorySize),
+    DirectorySize >= 4 * PtSize + 8,
+    !pe_tls_directory_with_callbacks(Beg,DirectorySize),
+    EA = range(Beg,Beg + 4 * PtSize,PtSize),
+    relocation(EA,"HIGHLOW",_,_,_,_,_),
+    data_uword(EA,PtSize,Value),
+    Target = as(Value,address),
+    loaded_section(TargetBeg,TargetEnd,_),
+    Target >= TargetBeg,
+    Target < TargetEnd.
+
+// A TLS end pointer is allowed to denote the end of its zero-filled template.
+// Anchor that expression at a real block inside the BSS interval instead of
+// minting a symbol outside every block.  Keeping the first two pointer-sized
+// cells separate also preserves the template/tail split used by PE32 linkers.
+pe_ia32_relocated_tls_field(EA,Anchor,Target,PtSize,as(Target,number)-as(Anchor,number)):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    arch.pointer_size(PtSize),
+    PtSize = 4,
+    pe_data_directory("TLS_TABLE",Beg,DirectorySize),
+    DirectorySize >= 4 * PtSize + 8,
+    !pe_tls_directory_with_callbacks(Beg,DirectorySize),
+    EA = range(Beg,Beg + 4 * PtSize,PtSize),
+    relocation(EA,"HIGHLOW",_,_,_,_,_),
+    data_uword(EA,PtSize,Value),
+    Target = as(Value,address),
+    data_uword(Beg,PtSize,TlsStartValue),
+    data_uword(Beg + PtSize,PtSize,TlsEndValue),
+    TlsStart = as(TlsStartValue,address),
+    TlsEnd = as(TlsEndValue,address),
+    Target = TlsEnd,
+    Anchor = TlsStart + 2 * PtSize,
+    Anchor < Target.
+
+labeled_ea(Anchor):-
+    pe_ia32_relocated_tls_field(_,Anchor,_,_,_).
+
+.decl pe_ia32_tls_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Offset:number)
+.output pe_ia32_tls_symbolic_expr
+
+pe_ia32_tls_symbolic_expr(EA,Size,Symbol,Offset):-
+    pe_ia32_relocated_tls_field(EA,Anchor,_,Size,Offset),
+    best_symexpr_symbol(Anchor,Symbol,"Beg").
+
+// The first four fields of IMAGE_TLS_DIRECTORY are absolute VA pointers:
+// raw-data begin/end, TLS index, and callback array.  Their semantics are
+// defined by PE itself and must bypass heuristic data-object competition so
+// LINK can recreate the corresponding base relocations.
+symbolic_data(EA,PtSize,as(Val,address)):-
+    pe_tls_directory_with_callbacks(Beg,Size),
+    arch.pointer_size(PtSize),
+    EA = range(Beg,Beg + 4 * PtSize,PtSize),
+    data_uword(EA,PtSize,Val).
+
+// Resources are emitted and linked outside the ASM path used by the PE
+// reader.  Preserve pointer-shaped literals outside .rsrc as literals when
+// their destination is inside the resource directory.  A symbolic expression
+// cannot be resolved by pprinter once that destination is absent from the ASM;
+// sources inside .rsrc are intentionally left unchanged here.
+suppressed_data_symbol_candidate(EA,Dest):-
+    binary_format("PE"),
+    address_in_data(EA,Dest),
+    pe_data_directory("RESOURCE_TABLE",ResourceBegin,ResourceSize),
+    ResourceSize > 0,
+    Dest >= ResourceBegin,
+    Dest < ResourceBegin + ResourceSize,
+    (EA < ResourceBegin; EA >= ResourceBegin + ResourceSize),
+    !relocation(EA,_,_,_,_,_,_).
+
+got_reference(Address,Function):-
+    pe_import_entry(Address,_,Function,_).
+
+.decl iat_proxy_symbolic_operand(EA:address,Index:operand_index)
+
+.decl iat_register_call_use(Iat:address,LoadEA:address,CallEA:address)
+
+iat_register_call_use(Iat,LoadEA,CallEA):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    code(LoadEA),
+    symbolic_operand(LoadEA,_,Iat,_),
+    pe_import_entry(Iat,_,_,_),
+    instruction_get_dest_op(LoadEA,_,DstOp),
+    op_regdirect_contains_reg(DstOp,Reg),
+    reg_def_use.def_used(LoadEA,Reg,CallEA,_),
+    reg_call(CallEA,Reg).
+
+.decl repeatedly_called_iat(Iat:address)
+
+.decl iat_direct_call_use(Iat:address,CallEA:address)
+
+iat_direct_call_use(Iat,CallEA):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    pe_import_entry(Iat,_,_,_),
+    indirect_call(CallEA),
+    symbolic_operand(CallEA,_,Iat,_).
+
+// A direct memory-call sequence is strong evidence that the slot represents
+// a linkable import rather than imported data.
+repeatedly_called_iat(Iat):-
+    iat_direct_call_use(Iat,_),
+    iat_register_call_use(Iat,_,_),
+    Count = count : { iat_direct_call_use(Iat,_) },
+    Count >= 3.
+
+// Compilers also hoist a frequently used IAT entry into a register.  Count
+// calls reached by one exact register definition, so unrelated loads of an
+// imported object do not accumulate into import-function evidence.
+repeatedly_called_iat(Iat):-
+    iat_register_call_use(Iat,LoadEA,_),
+    analyzer_heavily_referenced_import_iat(Iat),
+    Count = count : { iat_register_call_use(Iat,LoadEA,_) },
+    Count >= 8.
+
+iat_proxy_symbolic_operand(EA,Index):-
+    binary_format("PE"),
+    code(EA),
+    symbolic_operand(EA,Index,Dest,_),
+    pe_import_entry(Dest,_,Function,_),
+    match(".*@[0-9]+$",Function).
+
+iat_proxy_symbolic_operand(EA,Index):-
+    binary_format("PE"),
+    code(EA),
+    symbolic_operand(EA,Index,Dest,_),
+    pe_import_entry(Dest,_,_,_),
+    repeatedly_called_iat(Dest).
+
+.decl analyzer_confirmed_code_address_operand(EA:address,Dest:address)
+analyzer_confirmed_code_address_operand(EA,Dest):-
+    analyzer_ida_symbolic_instruction(EA),
+    symbolic_operand_candidate(EA,_,Dest,_),
+    analyzer_code_block(Dest,_),
+    instruction(EA,Size,_,_,_,_,_,_,_,_),
+    direct_call(EA+Size,_).
+
+.decl analyzer_resource_immediate_address(Dest:address)
+analyzer_resource_immediate_address(Dest):-
+    analyzer_immediate_address(Dest),
+    pe_data_directory("RESOURCE_TABLE",ResourceBegin,ResourceSize),
+    ResourceSize > 0,
+    Dest >= ResourceBegin,
+    Dest < ResourceBegin + ResourceSize.
+
+.decl analyzer_operand_evidence_target(Dest:address)
+analyzer_operand_evidence_target(Dest):- analyzer_data_xref(_,Dest).
+analyzer_operand_evidence_target(Dest):- analyzer_absolute_operand(_,Dest).
+analyzer_operand_evidence_target(Dest):- analyzer_immediate_address(Dest).
+
+.decl analyzer_address_in_code_section(Dest:address)
+analyzer_address_in_code_section(Dest):-
+    analyzer_operand_evidence_target(Dest),
+    loaded_section(Beg,End,Section),
+    code_section(Section),
+    Dest >= Beg,
+    Dest < End.
+
+.decl analyzer_classified_code_section_address(Dest:address)
+analyzer_classified_code_section_address(Dest):-
+    analyzer_operand_evidence_target(Dest),
+    analyzer_code_block(Beg,Size),
+    Dest >= Beg,
+    Dest < Beg + Size.
+
+analyzer_classified_code_section_address(Dest):-
+    analyzer_operand_evidence_target(Dest),
+    analyzer_data_block(Beg,Size,_,Section),
+    code_section(Section),
+    Dest >= Beg,
+    Dest < Beg + Size.
+
+.decl analyzer_code_section_data_address(Dest:address)
+analyzer_code_section_data_address(Dest):-
+    analyzer_operand_evidence_target(Dest),
+    analyzer_data_block(Beg,Size,Kind,Section),
+    code_section(Section),
+    Kind != "Alignment",
+    Dest >= Beg,
+    Dest < Beg + Size.
+
+analyzer_code_section_data_address(Dest):-
+    analyzer_operand_evidence_target(Dest),
+    analyzer_ida_data_range(Beg,Size),
+    analyzer_address_in_code_section(Dest),
+    Dest >= Beg,
+    Dest < Beg + Size.
+
+analyzer_code_section_data_address(Dest):-
+    analyzer_operand_evidence_target(Dest),
+    analyzer_ida_dword_range(Beg,Size),
+    analyzer_address_in_code_section(Dest),
+    Dest >= Beg,
+    Dest < Beg + Size.
+
+.decl analyzer_confirmed_code_data_operand(EA:address,Dest:address)
+analyzer_confirmed_code_data_operand(EA,Dest):-
+    symbolic_operand_candidate(EA,Index,Dest,_),
+    analyzer_code_section_data_address(Dest),
+    (
+        analyzer_data_xref(EA,Dest);
+        instruction_immediate_offset(EA,Index,Offset,4),
+        analyzer_absolute_operand(EA+Offset,Dest);
+        instruction_displacement_offset(EA,Index,Offset,4),
+        analyzer_absolute_operand(EA+Offset,Dest)
+    ).
+
+.decl analyzer_unclassified_code_xref_operand(EA:address,Dest:address)
+analyzer_unclassified_code_xref_operand(EA,Dest):-
+    analyzer_data_xref(EA,Dest),
+    analyzer_address_in_code_section(Dest),
+    !analyzer_classified_code_section_address(Dest).
+
+// In a PE32 image which carries base relocations, an encoded absolute VA is
+// an address only when the loader has a HIGHLOW entry for those exact four
+// bytes.  Values which merely happen to equal an in-image VA are ordinary
+// immediates (masks, packed fields, sentinels, and similar constants).  Direct
+// relative control flow and IAT proxy operands are represented by separate
+// rules and intentionally remain symbolic without a HIGHLOW at the rel32
+// field itself.
+// A lone analyzer DATA xref contributes +100 in the generic symbolization
+// rules.  Make the architectural absence of HIGHLOW decisive instead of a
+// zero-score tie; the +200 structural exceptions below still win.
+symbolic_operand_point(EA,Index,-101,"unrelocated PE32 absolute operand"):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    relocation(_,"HIGHLOW",_,_,_,_,_),
+    symbolic_operand_candidate(EA,Index,Dest,_),
+    (
+        instruction_immediate_offset(EA,Index,Offset,4);
+        instruction_displacement_offset(EA,Index,Offset,4)
+    ),
+    !relocation(EA+Offset,"HIGHLOW",_,_,_,_,_),
+    !direct_call(EA,_),
+    !arch.jump(EA),
+    !analyzer_resource_immediate_address(Dest),
+    !analyzer_confirmed_code_address_operand(EA,Dest),
+    !pe_import_entry(Dest,_,_,_).
+
+// Structural analyzer evidence can still identify an intentional address when
+// the original PE omitted a base-relocation entry.  Make those narrowly
+// confirmed cases dominate the conservative no-HIGHLOW penalty above.
+symbolic_operand_point(EA,Index,200,"analyzer-confirmed PE32 absolute operand"):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    symbolic_operand_candidate(EA,Index,Dest,_),
+    (
+        analyzer_resource_immediate_address(Dest);
+        analyzer_confirmed_code_address_operand(EA,Dest);
+        analyzer_unclassified_code_xref_operand(EA,Dest)
+    ).
+
+// The generic score is deliberately additive, so unrelated data-flow evidence
+// can turn the -101 penalty above into a zero-score tie.  For a PE32 image that
+// actually carries HIGHLOW relocations, however, the loader contract is a hard
+// fact: an absolute four-byte operand without a relocation is not an image
+// pointer.  Veto that final tie while retaining only authoritative structural
+// exceptions (resources, confirmed address operands, and imports).  This is
+// derived solely from PE metadata and contains no image-specific values or
+// addresses.
+//
+// A logical immediate which happens to equal the preferred image base is an
+// especially important instance of that rule.  Analyzer xrefs commonly label
+// constants such as TEST/OR ..., 0x400000 as __ImageBase even though the value
+// is a bit mask.  Unlike an address, the PE loader deliberately does not
+// relocate that immediate.  Make the loader contract a hard veto here: the
+// generic analyzer-code-address exception below must not turn the mask back
+// into a layout-dependent symbolic expression.
+suppressed_symbolic_operand(EA,Index):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    relocation(_,"HIGHLOW",_,_,_,_,_),
+    symbolic_operand_candidate(EA,Index,Dest,_),
+    base_address(ImageBase),
+    Dest = ImageBase,
+    instruction_get_operation(EA,Operation),
+    arch.logic_operation(Operation),
+    instruction_immediate_offset(EA,Index,Offset,4),
+    !relocation(EA+Offset,"HIGHLOW",_,_,_,_,_).
+
+suppressed_symbolic_operand(EA,Index):-
+    binary_format("PE"),
+    binary_isa("X86"),
+    relocation(_,"HIGHLOW",_,_,_,_,_),
+    symbolic_operand_candidate(EA,Index,Dest,_),
+    (
+        instruction_immediate_offset(EA,Index,Offset,4);
+        instruction_displacement_offset(EA,Index,Offset,4)
+    ),
+    !relocation(EA+Offset,"HIGHLOW",_,_,_,_,_),
+    !direct_call(EA,_),
+    !arch.jump(EA),
+    !analyzer_resource_immediate_address(Dest),
+    !analyzer_confirmed_code_address_operand(EA,Dest),
+    !pe_import_entry(Dest,_,_,_).
+
+symbolic_expr(EA+InstrOffset,Size,ImpSymbol,0):-
+    iat_proxy_symbolic_operand(EA,Index),
+    symbolic_operand(EA,Index,Dest,_),
+    pe_import_entry(Dest,_,Function,_),
+    ImpSymbol = cat("__imp__",Function),
+    (
+        instruction_immediate_offset(EA,Index,InstrOffset,Size);
+        instruction_displacement_offset(EA,Index,InstrOffset,Size)
+    ),
+    !symbolic_expr_from_relocation(EA+InstrOffset,_,_,_,_),
+    !symbol_minus_symbol_from_relocation(EA+InstrOffset,_,_,_,_,_),
+    !symbol_minus_symbol(EA+InstrOffset,_,_,_,_,_).
+
+//PE binaries have plt-like entries
+// These are no delimited to their own section
+plt_block(EA,Function):-
+    binary_format("PE"),
+    pc_relative_jump(EA,Got_entry),
+    unconditional_jump(EA),
+    pe_import_entry(Got_entry,_,Function,_),
+    code_in_block(EA,EA).
+
+.decl reg_has_base_image(EA:address,Reg:register)
+
+.decl pe_image_base_symbol(Symbol:symbol)
+
+pe_image_base_symbol("___ImageBase"):-
+    binary_format("PE"),
+    binary_isa("X86").
+
+pe_image_base_symbol("__ImageBase"):-
+    binary_format("PE"),
+    !binary_isa("X86").
+
+// PE32+ .pdata is an array of IMAGE_RUNTIME_FUNCTION_ENTRY records.  Its
+// three DWORD fields are RVAs, not ordinary integers.  Preserve them as
+// target-ImageBase expressions so MASM emits IMAGEREL operands and LINK can
+// rebuild valid unwind metadata after code layout changes.
+.decl pe_runtime_target(Target:address)
+
+.decl pe_unwind_exception_data(EA:address,Target:address)
+
+// For PE32+ UNWIND_INFO with a language-specific handler, Ghidra exposes the
+// zero-length ExceptionData tail by its exact start.  Its first DWORD is an
+// image-relative metadata pointer only when the original RVA resolves into a
+// real loaded section.  Scope-table counts and flags stay numeric because
+// their small values resolve into Headers (or outside every section).
+pe_unwind_exception_data(EA,Target):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    analyzer_data_block(EA,1,"pe-unwind-exception-data",".rdata"),
+    base_address(ImageBase),
+    data_uword(EA,4,Rva),
+    Target = as(as(ImageBase,unsigned) + Rva,address),
+    loaded_section(TargetBeg,TargetEnd,TargetSection),
+    TargetSection != "Headers",
+    !section_property(TargetSection,"Executable"),
+    TargetBeg <= Target,
+    Target < TargetEnd.
+
+pe_runtime_target(Target):-
+    pe_unwind_exception_data(_,Target).
+
+pe_runtime_target(Begin),
+pe_runtime_target(End),
+pe_runtime_target(Unwind):-
+    pe_runtime_function_entry(_,Begin,End,Unwind).
+
+// PDATA has a deliberately narrow symbol vocabulary.  A BeginAddress keeps
+// the ordinary inferred FUN_ symbol only when function inference created it;
+// an input/local symbol at the same address must not leak into the exception
+// table.  Every other BeginAddress and every End/Unwind field uses the stable
+// PE RVA spelling.  ExceptionData targets use the same spelling.
+.decl pe_runtime_function_begin_target(Target:address)
+.decl pe_runtime_function_end_target(Target:address)
+.decl pe_runtime_function_unwind_target(Target:address)
+
+pe_runtime_function_begin_target(Begin):-
+    pe_runtime_function_entry(_,Begin,_,_).
+
+pe_runtime_function_end_target(End):-
+    pe_runtime_function_entry(_,_,End,_).
+
+pe_runtime_function_unwind_target(Unwind):-
+    pe_runtime_function_entry(_,_,_,Unwind).
+
+.decl pe_runtime_inferred_function_symbol(Target:address,Name:symbol)
+.decl pe_runtime_pdata_pd_target(Target:address)
+.decl pe_runtime_required_pd_target(Target:address)
+.decl pe_runtime_pd_target_symbol(Target:address,Name:symbol)
+
+pe_runtime_inferred_function_symbol(Target,Name):-
+    pe_runtime_function_begin_target(Target),
+    function_inference.function_entry(Target),
+    !symbol_score(Target,_,_,"Beg",_),
+    Name = cat("FUN_",@to_string_hex(Target)).
+
+pe_runtime_pdata_pd_target(Target):-
+    pe_runtime_function_begin_target(Target),
+    !pe_runtime_inferred_function_symbol(Target,_).
+
+pe_runtime_pdata_pd_target(Target):-
+    pe_runtime_function_end_target(Target).
+
+pe_runtime_pdata_pd_target(Target):-
+    pe_runtime_function_unwind_target(Target).
+
+pe_runtime_required_pd_target(Target):-
+    pe_runtime_pdata_pd_target(Target).
+
+pe_runtime_required_pd_target(Target):-
+    pe_unwind_exception_data(_,Target).
+
+inferred_symbol(Target,Name,"LOCAL","DEFAULT","NONE","Beg"),
+pe_runtime_pd_target_symbol(Target,Name):-
+    pe_runtime_required_pd_target(Target),
+    base_address(ImageBase),
+    Rva = as(Target,unsigned) - as(ImageBase,unsigned),
+    Name = cat("PD_",@to_string_hex32_upper(Rva)).
+
+// Only data-side runtime targets have a layout-free anchor policy: x64
+// UnwindInfoAddress and verified ExceptionData pointers denote metadata bytes,
+// while their PD_ identity is represented by a zero-sized CodeBlock.  The
+// code-side PD/FUN/.L ordering depends on source-level label order, so it is
+// intentionally not guessed here.
+.decl pe_runtime_pd_zero_anchor(Target:address,Name:symbol)
+.output pe_runtime_pd_zero_anchor
+
+pe_runtime_pd_zero_anchor(Target,Name):-
+    pe_runtime_function_unwind_target(Target),
+    pe_runtime_pd_target_symbol(Target,Name),
+    loaded_section(Begin,End,Section),
+    Begin <= Target,
+    Target < End,
+    !section_property(Section,"Executable").
+
+pe_runtime_pd_zero_anchor(Target,Name):-
+    pe_unwind_exception_data(_,Target),
+    pe_runtime_pd_target_symbol(Target,Name).
+
+block_needs_splitting_at(Target):-
+    pe_runtime_target(Target),
+    code_in_block(Target,Block),
+    Target != Block.
+
+data_object_boundary(Target):-
+    pe_runtime_target(Target).
+
+.decl pe_runtime_function_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
+.output pe_runtime_function_symbolic_expr
+
+pe_runtime_function_symbolic_expr(Entry,4,ImageBaseSymbol,TargetSymbol,1,0):-
+    pe_runtime_function_entry(Entry,Begin,_,_),
+    pe_runtime_inferred_function_symbol(Begin,TargetSymbol),
+    pe_image_base_symbol(ImageBaseSymbol).
+
+pe_runtime_function_symbolic_expr(Entry,4,ImageBaseSymbol,TargetSymbol,1,0):-
+    pe_runtime_function_entry(Entry,Begin,_,_),
+    !pe_runtime_inferred_function_symbol(Begin,_),
+    pe_runtime_pd_target_symbol(Begin,TargetSymbol),
+    pe_image_base_symbol(ImageBaseSymbol).
+
+pe_runtime_function_symbolic_expr(Entry+4,4,ImageBaseSymbol,TargetSymbol,1,0):-
+    pe_runtime_function_entry(Entry,_,End,_),
+    pe_image_base_symbol(ImageBaseSymbol),
+    pe_runtime_pd_target_symbol(End,TargetSymbol).
+
+pe_runtime_function_symbolic_expr(Entry+8,4,ImageBaseSymbol,TargetSymbol,1,0):-
+    pe_runtime_function_entry(Entry,_,_,Unwind),
+    pe_image_base_symbol(ImageBaseSymbol),
+    pe_runtime_pd_target_symbol(Unwind,TargetSymbol).
+
+// Recover layout-free ThrowInfo roots from the Microsoft x64 calling
+// convention. Export only explicit 64-bit image-address LEAs in executable
+// bytes. A bounded raw-instruction scan in the C++ integration requires a
+// unique final containing block and follows each seed to its first same-block
+// call while treating every RDX-family write and every intervening call as a
+// barrier. Keeping the path out of Datalog avoids a large address-pair join
+// without trusting an analyzer or an address-specific helper name.
+.decl pe_throw_rdx_image_lea(EA:address,Target:address) inline
+
+pe_throw_rdx_image_lea(EA,Target):-
+    arch.pc_relative_addr(EA,"RDX",Target),
+    instruction_get_dest_op(EA,_,DestOp),
+    op_regdirect(DestOp,"RDX").
+
+// These predicates mirror only the call-evidence preconditions checked before
+// graph parsing by the C++ decoder. Do not inspect ThrowInfo contents here:
+// malformed mapped roots must reach the parser and remain negative evidence
+// against accepting their callee family.
+.decl pe_throw_executable_address(EA:address) inline
+
+pe_throw_executable_address(EA):-
+    loaded_section(Begin,End,Section),
+    section_property(Section,"Executable"),
+    Begin <= EA,
+    EA < End,
+    @functor_data_valid(EA,1) = 1.
+
+.decl pe_throw_root_address(EA:address) inline
+
+pe_throw_root_address(EA):-
+    loaded_section(Begin,End,Section),
+    section_property(Section,"Initialized"),
+    !section_property(Section,"Executable"),
+    Begin <= EA,
+    EA < End,
+    EA % 4 = 0,
+    @functor_data_valid(EA,1) = 1.
+
+.decl pe_throw_lea_seed(EA:address,ThrowInfo:address)
+.output pe_throw_lea_seed
+
+pe_throw_lea_seed(EA,ThrowInfo):-
+    binary_format("PE"),
+    binary_isa("X64"),
+    pe_throw_rdx_image_lea(EA,ThrowInfo),
+    pe_throw_executable_address(EA),
+    pe_throw_root_address(ThrowInfo).
+
+reg_has_base_image(EA,Reg):-
+    base_address(ImageBase),
+    pc_relative_operand(EA,_,ImageBase),
+    code(EA),
+    reg_def_use.def(EA,Reg),
+    instruction_get_operation(EA,"LEA").
+
+symbolic_expr_from_relocation(EA_data,Size,ImageBaseSymbol,0,ImageBase),
+reg_has_base_image(EA_code,Reg):-
+    binary_format("PE"),
+    pe_image_base_symbol(ImageBaseSymbol),
+    base_address(ImageBase),
+    arch.pointer_size(Size),
+    code(EA_code),
+    arch.load(EA_code,_,_,_,_,_,_,_),
+    pc_relative_operand(EA_code,_,EA_data),
+    data_word(EA_data,Size,Value), ImageBase = as(Value,address),
+    reg_def_use.def(EA_code,Reg).
+
+reg_has_base_image(EA,Reg):-
+    reg_has_base_image(EA2,Reg2),
+    reg_def_use.def_used(EA2,Reg2,EA,_),
+    (
+        arch.move_reg_reg(EA,Reg,Reg2);
+        arch.reg_reg_arithmetic_operation(EA,Reg,Reg2,_,Mult,0), Mult>1
+    ).
+
+.decl possible_rva_operand(EA:address,Index:operand_index,Dest:address)
+
+possible_rva_operand(EA,Op_index,RVA):-
+    instruction_get_op(EA,Op_index,Op),
+    op_indirect(Op,_,_,_,_,Value,_), Value >= 0,
+    RVA = as(Value,address),
+    base_address(ImageBase),
+    loaded_section(Begin,End,_),
+    (ImageBase + RVA) >= Begin,
+    (ImageBase + RVA) < End.
+
+.decl base_relative_operand(EA:address,Index:operand_index,Dest:address)
+
+// Indirect access using register with ImageBase
+base_relative_operand(EA_used,Op_index,RVA):-
+    reg_has_base_image(EA_def,Reg),
+    reg_def_use.def_used(EA_def,Reg,EA_used,Op_index),
+    possible_rva_operand(EA_used,Op_index,RVA).
+
+// Indirect access later added to ImageBase
+base_relative_operand(EA_def1,Op_index,as(Value,address)):-
+    reg_has_base_image(EA_def2,Reg2),
+    reg_def_use.def_used(EA_def2,Reg2,EA,_),
+    arch.reg_reg_arithmetic_operation(EA,Reg1,Reg1,Reg2,1,0),
+    reg_def_use.def_used(EA_def1,Reg1,EA,_),
+
+    instruction_get_op(EA_def1,Op_index,Op),
+    instruction_get_operation(EA_def1,"LEA"),
+    op_indirect(Op,_,_,_,_,Value,_), Value > 0.
+
+// Indirect access later added to ImageBase in an indirect operand
+base_relative_operand(EA_def1,Op_index,as(Value,address)):-
+    reg_has_base_image(EA_def2,Reg2),
+    reg_def_use.def_used(EA_def2,Reg2,EA,Op_index_access),
+    (
+        data_access(EA,Op_index_access,"NONE",Reg2,Reg1,1,0,_);
+        data_access(EA,Op_index_access,"NONE",Reg1,Reg2,1,0,_)
+    ),
+    !instruction_get_operation(EA,"LEA"),
+    reg_def_use.def_used(EA_def1,Reg1,EA,_),
+
+    instruction_get_op(EA_def1,Op_index,Op),
+    instruction_get_operation(EA_def1,"LEA"),
+    op_indirect(Op,_,_,_,_,Value,_), Value > 0.
+
+// reg_has_base_image and both def-use links are recursive in the surrounding
+// SCC.  In the two def-use delta versions the default plan starts from every
+// image-base definition, postponing the small delta until the middle/end of
+// the join.  Drive each version from its recursive delta and follow the data
+// access chain in the connected direction.
+.plan 0: (1,2,3,4,6,5,7),
+      1: (2,1,3,4,6,5,7),
+      2: (4,3,2,1,6,5,7)
+
+// Chained indirect access:
+// lea         r15,[0000000180000000h]
+//    ... Some logic that uses r15 to calculate an offset.
+// lea         rbp,[rdx*4+00000000003FFA7Ch]
+//    ...
+// movzx       ecx,byte ptr [rbp+r15+3]
+base_relative_operand(EA_def2,Op_index_access,RVA):-
+    reg_has_base_image(EA_def1,Reg1),
+    reg_def_use.def_used(EA_def1,Reg1,EA,_),
+
+    data_access(EA_def2,Op_index_access,"NONE","NONE",_,4,Offset,_), Offset > 0,
+    reg_def_use.def_used(EA_def2,Reg2,EA,_),
+    possible_rva_operand(EA_def2,Op_index_access,RVA),
+
+    (
+        data_access(EA,_,"NONE",Reg1,Reg2,1,_,_);
+        data_access(EA,_,"NONE",Reg2,Reg1,1,_,_)
+    ).
+
+.decl base_relative_symbolic_operand(EA:address,Index:operand_index,Dest:address)
+
+symbol_minus_symbol(EA+Disp_offset,Size,ImageBase,ImageBase+Value,1,0),
+base_relative_symbolic_operand(EA,Op_index,Value):-
+    base_relative_operand(EA,Op_index,Value),
+    !pc_relative_operand(EA,Op_index,_),
+    instruction_displacement_offset(EA,Op_index,Disp_offset,_),
+    instruction_get_op(EA,Op_index,Op),
+    op_indirect(Op,_,_,_,_,_,Size),
+    base_address(ImageBase).
+
+inferred_special_symbol(ImageBase,ImageBaseSymbol,"LOCAL","DEFAULT","NONE","Beg"):-
+    binary_format("PE"),
+    pe_image_base_symbol(ImageBaseSymbol),
+    base_address(ImageBase).
+
+// Ghidra's ImageBaseOffset32 type is exact evidence for an RVA in the
+// delay-import directory.
+.decl trusted_analyzer_image_base_offset(EA:address,Target:address,Size:unsigned)
+
+trusted_analyzer_image_base_offset(EA,Target,Size):-
+    binary_format("PE"),
+    analyzer_image_base_offset(EA,Target,Size),
+    loaded_section(Beg,End,".didata"),
+    Beg <= EA,
+    EA + Size <= End,
+    Beg <= Target,
+    Target < End.
+
+.decl analyzer_pe_metadata_record(Beg:address,Size:unsigned)
+.decl analyzer_pe_metadata_record_owned_end(Beg:address,End:address)
+
+analyzer_pe_metadata_record(Beg,Size):-
+    analyzer_data_block(Beg,Size,"pe-unwind-info",".rdata").
+
+// Ghidra's top-level PEx64_UnwindInfo extent stops before bytes which are
+// nevertheless owned by the record in the PE encoding.  A handler record has
+// one image-RVA DWORD at its synthetic ExceptionData marker; records without
+// a handler own their normal DWORD-alignment tail.  Use the encoded ownership
+// boundary instead of leaving those bytes as artificial standalone blocks.
+analyzer_pe_metadata_record_owned_end(Beg,Beg+Size+4):-
+    analyzer_pe_metadata_record(Beg,Size),
+    pe_unwind_exception_data(Beg+Size,_).
+
+analyzer_pe_metadata_record_owned_end(Beg,Beg+Size+Padding):-
+    analyzer_pe_metadata_record(Beg,Size),
+    !pe_unwind_exception_data(Beg+Size,_),
+    Padding = (4 - (Size % 4)) % 4.
+
+.decl trusted_analyzer_pe_metadata_image_base_offset(EA:address,Target:address,Size:unsigned)
+
+trusted_analyzer_pe_metadata_image_base_offset(EA,Target,Size):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    analyzer_image_base_offset(EA,Target,Size),
+    Size = 4,
+    analyzer_pe_metadata_record(Beg,RecordSize),
+    Beg <= EA,
+    EA + Size <= Beg + RecordSize,
+    loaded_section(TargetBeg,TargetEnd,_),
+    TargetBeg <= Target,
+    Target < TargetEnd.
+
+// A validated image-relative field in a PE unwind record has an exact target,
+// not merely an address relative to a convenient containing block. Give it
+// the stable PE RVA symbol used by PDATA so relayout never changes the field's
+// meaning when a FUN_/.L_ alias or the containing block changes.
+pe_runtime_required_pd_target(Target):-
+    trusted_analyzer_pe_metadata_image_base_offset(_,Target,_).
+
+labeled_ea(Target):-
+    trusted_analyzer_image_base_offset(_,Target,_).
+
+data_object_boundary(Beg),
+data_object_boundary(End):-
+    analyzer_pe_metadata_record_owned_end(Beg,End).
+
+// Exact metadata targets are genuine address boundaries. Preserve an existing
+// code start when possible, split only an interior code target, and delimit
+// non-executable metadata directly at the resolved RVA.
+block_needs_splitting_at(Target):-
+    trusted_analyzer_pe_metadata_image_base_offset(_,Target,_),
+    code_in_block(Target,Block),
+    Target != Block.
+
+data_object_boundary(Target):-
+    trusted_analyzer_pe_metadata_image_base_offset(_,Target,_),
+    loaded_section(Beg,End,Section),
+    Beg <= Target,
+    Target < End,
+    !section_property(Section,"Executable").
+
+// Anchor unwind RVAs at an existing containing block start instead of cutting
+// every target into a new block.  The expression addend preserves the exact
+// target VA while leaving unrelated code/data partitioning unchanged.
+.decl analyzer_pe_metadata_target(Target:address)
+.decl analyzer_pe_metadata_anchor_candidate(Target:address,Anchor:address)
+.decl analyzer_pe_metadata_target_anchor(Target:address,Anchor:address,Offset:number)
+
+analyzer_pe_metadata_target(Target):-
+    trusted_analyzer_pe_metadata_image_base_offset(_,Target,_).
+
+analyzer_pe_metadata_anchor_candidate(Target,Block):-
+    analyzer_pe_metadata_target(Target),
+    code_in_block(Target,Block).
+
+analyzer_pe_metadata_anchor_candidate(Target,Beg):-
+    analyzer_pe_metadata_target(Target),
+    data_segment(Beg,End),
+    Beg <= Target,
+    Target < End.
+
+analyzer_pe_metadata_anchor_candidate(Target,Boundary):-
+    analyzer_pe_metadata_target(Target),
+    data_segment(Beg,End),
+    Beg <= Target,
+    Target < End,
+    analyzer_data_block(Boundary,_,_,_),
+    Beg <= Boundary,
+    Boundary <= Target.
+
+analyzer_pe_metadata_target_anchor(Target,Anchor,Offset):-
+    analyzer_pe_metadata_target(Target),
+    Anchor = max Candidate : {analyzer_pe_metadata_anchor_candidate(Target,Candidate)},
+    Offset = as(Target,number) - as(Anchor,number).
+
+labeled_ea(Anchor):-
+    analyzer_pe_metadata_target_anchor(_,Anchor,_).
+
+// Preserve the trusted subset separately so the GTIRB builder can materialize
+// expressions that live inside a larger descriptor DataBlock.
+.decl analyzer_image_base_offset_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
+.output analyzer_image_base_offset_symbolic_expr
+
+analyzer_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,0):-
+    trusted_analyzer_image_base_offset(EA,Target,Size),
+    pe_image_base_symbol(ImageBaseSymbol),
+    best_symexpr_symbol(Target,TargetSymbol,"Beg").
+
+.decl analyzer_pe_metadata_image_base_offset_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
+.output analyzer_pe_metadata_image_base_offset_symbolic_expr
+
+.decl analyzer_optional_pe_image_base_offset_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Symbol2:symbol,Scale:unsigned,Offset:number)
+.output analyzer_optional_pe_image_base_offset_symbolic_expr
+
+.decl pe_optional_metadata_offset(EA:address,Target:address,Size:unsigned)
+.decl pe_optional_metadata_target(Target:address)
+.decl pe_optional_metadata_fallback_target(Target:address)
+.decl pe_optional_metadata_target_symbol(Target:address,Name:symbol)
+
+.decl pe_dir64_defined_data_pointer(EA:address,Target:address)
+.decl pe_dir64_defined_data_target(Target:address)
+.decl pe_dir64_defined_data_fallback_target(Target:address)
+.decl pe_dir64_defined_data_target_symbol(Target:address,Name:symbol)
+.decl pe_readonly_dir64_exact_code_slot(EA:address,Target:address)
+.decl pe_readonly_contiguous_dir64_code_pointer(EA:address,Target:address)
+
+pe_dir64_defined_data_pointer(EA,Target):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    analyzer_defined_data_pointer_slot_section(EA,Target,8,Section),
+    data_section(Section),
+    section_property(Section,"Writable"),
+    relocation(EA,"DIR64",_,_,_,_,_),
+    data_uword(EA,8,RawTarget),
+    Target = as(RawTarget,address),
+    loaded_section(TargetBeg,TargetEnd,TargetSection),
+    TargetSection != "Headers",
+    TargetBeg <= Target,
+    Target < TargetEnd.
+
+pe_dir64_defined_data_target(Target):-
+    pe_dir64_defined_data_pointer(_,Target).
+
+pe_dir64_defined_data_target_symbol(Target,Name):-
+    pe_dir64_defined_data_target(Target),
+    best_symexpr_symbol(Target,Name,"Beg").
+
+pe_dir64_defined_data_fallback_target(Target):-
+    pe_dir64_defined_data_target(Target),
+    !best_symexpr_symbol(Target,_,"Beg").
+
+inferred_symbol(Target,Name,"LOCAL","DEFAULT","NONE","Beg"),
+pe_dir64_defined_data_target_symbol(Target,Name):-
+    pe_dir64_defined_data_fallback_target(Target),
+    base_address(ImageBase),
+    Rva = as(Target,unsigned) - as(ImageBase,unsigned),
+    Name = cat("PD_",@to_string_hex32_upper(Rva)).
+
+data_object_boundary(Target):-
+    pe_dir64_defined_data_fallback_target(Target).
+
+.decl analyzer_dir64_defined_data_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Offset:number)
+.output analyzer_dir64_defined_data_symbolic_expr
+
+analyzer_dir64_defined_data_symbolic_expr(EA,8,TargetSymbol,0):-
+    pe_dir64_defined_data_pointer(EA,Target),
+    pe_dir64_defined_data_target_symbol(Target,TargetSymbol).
+
+// Read-only C++ virtual/function-pointer tables are not analyzer-defined data,
+// but their native DIR64 relocations still have to survive re-linking.  Keep
+// this independent of names and analyzer types: accept only an interior slot
+// of a contiguous run of three native DIR64 relocations, and require every raw
+// value in that run to be the exact start of selected executable code.  The
+// GTIRB builder performs the final unique-owner and symbol-address checks and
+// adds the expression fill-only, so this rule creates no blocks or symbols.
+pe_readonly_dir64_exact_code_slot(EA,Target):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    relocation(EA,"DIR64",_,_,_,_,_),
+    data_uword(EA,8,RawTarget),
+    Target = as(RawTarget,address),
+    loaded_section(SourceBeg,SourceEnd,SourceSection),
+    data_section(SourceSection),
+    SourceSection != "Headers",
+    !section_property(SourceSection,"Writable"),
+    SourceBeg <= EA,
+    EA + 8 <= SourceEnd,
+    loaded_section(TargetBeg,TargetEnd,TargetSection),
+    section_property(TargetSection,"Executable"),
+    TargetBeg <= Target,
+    Target < TargetEnd,
+    instruction(Target,_,_,_,_,_,_,_,_,_),
+    code_in_block(Target,Target).
+
+pe_readonly_contiguous_dir64_code_pointer(EA,Target):-
+    pe_readonly_dir64_exact_code_slot(EA-8,_),
+    pe_readonly_dir64_exact_code_slot(EA,Target),
+    pe_readonly_dir64_exact_code_slot(EA+8,_).
+
+.decl pe_readonly_contiguous_dir64_code_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Offset:number)
+.output pe_readonly_contiguous_dir64_code_symbolic_expr
+
+pe_readonly_contiguous_dir64_code_symbolic_expr(EA,8,TargetSymbol,0):-
+    pe_readonly_contiguous_dir64_code_pointer(EA,Target),
+    !symbolic_expr(EA,_,_,_),
+    !symbolic_expr_symbol_minus_symbol(EA,_,_,_,_,_),
+    best_symexpr_symbol(Target,TargetSymbol,"Beg").
+
+pe_optional_metadata_offset(EA,Target,Size):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    analyzer_image_base_offset(EA,Target,Size),
+    analyzer_data_block(Beg,RecordSize,Kind,".rdata"),
+    (
+        Kind = "pe-delay-import-descriptor";
+        Kind = "pe-image-base-offset64"
+    ),
+    Beg <= EA,
+    EA + Size <= Beg + RecordSize,
+    loaded_section(TargetBeg,TargetEnd,TargetSection),
+    TargetSection != "Headers",
+    TargetBeg <= Target,
+    Target < TargetEnd.
+
+pe_optional_metadata_target(Target):-
+    pe_optional_metadata_offset(_,Target,_).
+
+pe_optional_metadata_target_symbol(Target,Name):-
+    pe_optional_metadata_target(Target),
+    best_symexpr_symbol(Target,Name,"Beg").
+
+pe_optional_metadata_fallback_target(Target):-
+    pe_optional_metadata_target(Target),
+    !best_symexpr_symbol(Target,_,"Beg").
+
+inferred_symbol(Target,Name,"LOCAL","DEFAULT","NONE","Beg"),
+pe_optional_metadata_target_symbol(Target,Name):-
+    pe_optional_metadata_fallback_target(Target),
+    base_address(ImageBase),
+    Rva = as(Target,unsigned) - as(ImageBase,unsigned),
+    Name = cat("PD_",@to_string_hex32_upper(Rva)).
+
+data_object_boundary(Target):-
+    pe_optional_metadata_fallback_target(Target).
+
+analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,0):-
+    trusted_analyzer_pe_metadata_image_base_offset(EA,Target,Size),
+    pe_image_base_symbol(ImageBaseSymbol),
+    pe_runtime_pd_target_symbol(Target,TargetSymbol).
+
+analyzer_pe_metadata_image_base_offset_symbolic_expr(EA,4,ImageBaseSymbol,TargetSymbol,1,0):-
+    pe_unwind_exception_data(EA,Target),
+    pe_image_base_symbol(ImageBaseSymbol),
+    pe_runtime_pd_target_symbol(Target,TargetSymbol).
+
+// Optional typed PE metadata fields fill only final expression holes.  They do
+// not mint labels or split target blocks: a pre-existing best symbol is an
+// additional independent requirement.  The C++ builder merges this relation
+// after the primary UNWIND anchor relation and never overwrites an expression.
+analyzer_optional_pe_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,0):-
+    binary_format("PE"),
+    !binary_isa("X86"),
+    analyzer_image_base_offset(EA,Target,Size),
+    analyzer_data_block(Beg,RecordSize,Kind,".rdata"),
+    (
+        Kind = "pe-unwind-info";
+        Kind = "pe-rtti-record";
+        Kind = "pe-delay-import-descriptor";
+        Kind = "pe-image-base-offset64"
+    ),
+    Beg <= EA,
+    EA + Size <= Beg + RecordSize,
+    loaded_section(TargetBeg,TargetEnd,_),
+    TargetBeg <= Target,
+    Target < TargetEnd,
+    pe_image_base_symbol(ImageBaseSymbol),
+    best_symexpr_symbol(Target,TargetSymbol,"Beg").
+
+analyzer_optional_pe_image_base_offset_symbolic_expr(EA,Size,ImageBaseSymbol,TargetSymbol,1,0):-
+    pe_optional_metadata_offset(EA,Target,Size),
+    pe_image_base_symbol(ImageBaseSymbol),
+    pe_optional_metadata_target_symbol(Target,TargetSymbol).
+
+// The PE delay-load IAT and unload IAT contain paired absolute entries.  Ghidra
+// types the first array as pointer32 and its shadow as ImageBaseOffset32, whose
+// resolved value differs by ImageBase even though both stored DWORDs are equal.
+// Require both structural views of the same raw target before symbolizing.
+.decl trusted_delay_import_absolute_pair(PointerEA:address,ShadowEA:address,Target:address)
+
+trusted_delay_import_absolute_pair(PointerEA,ShadowEA,Target):-
+    binary_format("PE"),
+    base_address(ImageBase),
+    analyzer_delay_import_pointer(PointerEA,Target),
+    analyzer_image_base_offset(ShadowEA,ResolvedTarget,4),
+    ResolvedTarget = Target + ImageBase,
+    loaded_section(Beg,End,".didata"),
+    Beg <= PointerEA,
+    PointerEA + 4 <= End,
+    Beg <= ShadowEA,
+    ShadowEA + 4 <= End,
+    possible_ea(Target).
+
+labeled_ea(Target):-
+    trusted_delay_import_absolute_pair(_,_,Target).
+
+// A paired delay-import entry is also independent evidence for a code-block
+// boundary when the analyzer decoded a block at the exact target.  Without
+// this split, a preceding two-byte thunk and the 13-byte target thunk are
+// merged, leaving the inferred target symbol as an absolute value.
+block_needs_splitting_at(Target):-
+    trusted_delay_import_absolute_pair(_,_,Target),
+    analyzer_code_block(Target,_).
+
+// Keep these expressions out of symbolic_expr: that relation is also a data
+// boundary and would split the surrounding delay descriptor into DWORDs.
+// The GTIRB builder materializes this trusted output inside existing blocks.
+.decl analyzer_delay_import_absolute_symbolic_expr(EA:address,Size:unsigned,Symbol:symbol,Offset:number)
+.output analyzer_delay_import_absolute_symbolic_expr
+
+analyzer_delay_import_absolute_symbolic_expr(PointerEA,4,TargetSymbol,0):-
+    trusted_delay_import_absolute_pair(PointerEA,_,Target),
+    best_symexpr_symbol(Target,TargetSymbol,"Beg").
+
+analyzer_delay_import_absolute_symbolic_expr(ShadowEA,4,TargetSymbol,0):-
+    trusted_delay_import_absolute_pair(_,ShadowEA,Target),
+    best_symexpr_symbol(Target,TargetSymbol,"Beg").
+
+inferred_special_symbol(Start,"__EntryPoint","GLOBAL","DEFAULT","FUNC","Beg"):-
+    binary_format("PE"),
+    entry_point(Start).
+
+symbolic_operand_candidate(EA,Op_index,Dest,"data"):-
+    code(EA),
+    base_address(ImageBase),
+    pc_relative_operand(EA,Op_index,Dest),
+    Dest = ImageBase.
+
+.decl base_relative_operation(EA_relop:address,EA:address)
+
+base_relative_operation(EA_relop,EA_inst):-
+    base_relative_operand(EA_relop,_,_),
+    reg_def_use.def_used(EA_relop,_,EA_inst,_).
+
+base_relative_operation(EA_relop,EA_next):-
+    base_relative_operand(EA_relop,_,_),
+    reg_def_use.def_used(EA_relop,_,EA_inst,_),
+    reg_def_use.def_used(EA_inst,_,EA_next,_).
+
+.decl base_relative_jump(EA_relop:address,EA:address)
+
+// TODO: narrow by restricting base_relative_operation chain to operations a
+//       jump table address calculation would actually use.
+base_relative_jump(EA_relop,EA):-
+    reg_jump(EA,_),
+    base_relative_operation(EA_relop,EA).
+
+labeled_data_candidate(ImageBase+Dest):-
+    base_address(ImageBase),
+    base_relative_symbolic_operand(_,_,Dest).
+
+// Collect the few PE analyses that require reverse operand lookup into one
+// filtered relation. The large reverse lookup then has one consumer and can
+// be released before recursive value analyses.
+.decl pe_reverse_operand_match(kind:symbol, EA:address, Index:operand_index,
+                               Op:operand_code, Value:number, Size:unsigned)
+
+pe_reverse_operand_match("JUMP",EA,Index,Op,Offset,Size):-
+    binary_format("PE"),
+    instruction_get_op_by_operator(Op,EA,Index),
+    arch.jump(EA),
+    op_indirect(Op,_,_,_,_,Offset,Size).
+
+pe_reverse_operand_match("DOS_INDIRECT",EA,Index,Op,Offset,Size):-
+    binary_format("PE"),
+    base_address(ImageBase),
+    instruction_get_op_by_operator(Op,EA,Index),
+    op_indirect(Op,"NONE","NONE","NONE",1,Offset,Size),
+    as(Offset,address) >= ImageBase,
+    as(Offset,address) <= ImageBase + 64.
+
+pe_reverse_operand_match("DOS_IMMEDIATE",EA,Index,Op,Offset,1):-
+    binary_format("PE"),
+    base_address(ImageBase),
+    instruction_get_op_by_operator(Op,EA,Index),
+    op_immediate(Op,Offset,_),
+    as(Offset,address) >= ImageBase,
+    as(Offset,address) <= ImageBase + 64.
+
+.decl dos_header_symbolic_operand(EA:address,Dest:unsigned)
+
+symbolic_expr_from_relocation(EA+Disp_offset,Size,ImageBaseSymbol,as(Dest-ImageBase,number),Dest),
+dos_header_symbolic_operand(EA,Dest):-
+    binary_format("PE"),
+    pe_image_base_symbol(ImageBaseSymbol),
+    base_address(ImageBase),
+    pc_relative_operand(EA,_,Dest),
+    instruction_displacement_offset(EA,Op_index,Disp_offset,_),
+    instruction_get_op(EA,Op_index,Op),
+    op_indirect(Op,"NONE","NONE","NONE",_,_,Size),
+    Dest > ImageBase,
+    Dest < ImageBase + 64.
+
+symbolic_expr_from_relocation(EA+Disp_offset,Size,ImageBaseSymbol,as(Dest-ImageBase,number),Dest),
+dos_header_symbolic_operand(EA+Disp_offset,Dest):-
+    binary_format("PE"),
+    pe_image_base_symbol(ImageBaseSymbol),
+    base_address(ImageBase),
+    pe_reverse_operand_match("DOS_INDIRECT",EA,Op_index,_,Offset,Size),
+    instruction_displacement_offset(EA,Op_index,Disp_offset,_),
+    Dest = as(Offset,address),
+    Dest >= ImageBase,
+    Dest <= ImageBase+64.
+
+symbolic_expr_from_relocation(EA+Disp_offset,Size/8,ImageBaseSymbol,as(Dest-ImageBase,number),Dest),
+dos_header_symbolic_operand(EA+Disp_offset,Dest):-
+    binary_format("PE"),
+    pe_image_base_symbol(ImageBaseSymbol),
+    base_address(ImageBase),
+    pe_reverse_operand_match("DOS_IMMEDIATE",EA,Op_index,_,Offset,_),
+    instruction_immediate_offset(EA,Op_index,Disp_offset,_),
+    Size = 8,
+    Dest = as(Offset,address),
+    Dest >= ImageBase,
+    Dest <= ImageBase+64.
+
+jump_table_start(EA_jump,4,TableStart,TableReference,1):-
+    base_address(ImageBase),
+    base_relative_jump(EA_base,EA_jump),
+    base_relative_operand(EA_base,_,Value),
+    TableStart=ImageBase+Value,
+    TableReference=ImageBase.
+
+// the call to main is right after the call to "__p___argc"
+main_function(EA):-
+    code(EA1),
+    direct_call(EA1,PLT_ARGC),
+    plt_block(PLT_ARGC,"__p___argc"),
+    next(EA1,Block),
+    code_in_refined_block(EA_call_main,Block),
+    direct_call(EA_call_main,EA).
+
+inferred_special_symbol(EA,"main","PUBLIC","DEFAULT","NONE","Beg"):-
+    binary_format("PE"),
+    main_function(EA).
+
+// Off-cut base-relative reference to symbol:
+//    e.g.  movzx EDX,BYTE PTR [RAX+RCX*1+((IMAGEREL N_180fa2570)+7)]
+//                                                               ^^
+moved_label_class(EA,Op_index,"base-relative collides with pointer"),
+moved_data_label(EA+Disp_offset,Size,ImageBase+Dest,NewDest):-
+    base_address(ImageBase),
+    base_relative_symbolic_operand(EA,Op_index,Dest),
+    instruction_displacement_offset(EA,Op_index,Disp_offset,_),
+    symbol_minus_symbol(EA+Disp_offset,Size,_,_,_,_),
+    // Reference collides with a pointer.
+    arch.pointer_size(Pt_size),
+    address_in_data_refined_range.overlap(ImageBase+Dest,Pt_size,NewDest),
+    symbolic_data(NewDest,_,_).
+
+// Moved label due to padded jump table.
+symbolic_operand_candidate(EA,OpIndex,as(Offset,address),"jump-table"),
+moved_label_class(EA,OpIndex,"relax basic jump-table-start"),
+moved_label_candidate(EA,OpIndex,as(Offset,address),TableStart,6):-
+    padded_rel_addr_start(EA,OpIndex,TableStart,Offset,Dest1,Dest2),
+    code(Dest1),
+    code(Dest2).
+
+// Discriminate against coincidental, valid addresses in non-destructive
+// padding bytes. We do not decode padding JMP instructions as code.
+data_object_point(EA,Size,"symbol",-5,"data object in padding"):-
+    data_object_candidate(EA,Size,"symbol"),
+    npad(PaddingEA,PaddingSize),
+    is_padding(PaddingEA),
+    EA >= PaddingEA, EA < PaddingEA + PaddingSize.

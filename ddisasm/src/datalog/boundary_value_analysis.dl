@@ -1,0 +1,497 @@
+//===- boundary_value_analysis.dl ---------------------------*- datalog -*-===//
+//
+//  Copyright (C) 2022 GrammaTech, Inc.
+//
+//  This code is licensed under the GNU Affero General Public License
+//  as published by the Free Software Foundation, either version 3 of
+//  the License, or (at your option) any later version. See the
+//  LICENSE.txt file in the project root for license terms or visit
+//  https://www.gnu.org/licenses/agpl.txt.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+//  GNU Affero General Public License for more details.
+//
+//  This project is sponsored by the Office of Naval Research, One Liberty
+//  Center, 875 N. Randolph Street, Arlington, VA 22203 under contract #
+//  N68335-17-C-0700.  The content of the information does not necessarily
+//  reflect the position or policy of the Government and no official
+//  endorsement should be inferred.
+//
+//===----------------------------------------------------------------------===//
+/**
+This analysis looks for comparisons of a register to an immediate in order to
+bound the possible values of that register.
+
+For example, in the following jump table code, AL is bounded as less than or
+equal to 11 due to the comparison. This boundary value can be used by the
+jumptable propagation to determine a max size.
+
+    cmp AL,11
+    ja jumptable_default
+    lea RDI,QWORD PTR [RIP+.L_jumptable]
+    movzx EAX,AL
+    movsxd RAX,DWORD PTR [RDI+RAX*4]
+    add RAX,RDI
+    jmp RAX
+
+*/
+
+/**
+A pair of instructions that sets the flags register and then conditionally jump.
+
+Empty on architectures where a flags register is not used.
+*/
+.decl flags_and_jump_pair(EA_flags:address,EA_jmp:address,CC:condition_code)
+
+flags_and_jump_pair(EA_flags,EA_jmp,CC):-
+    arch.condition_flags_reg(Reg),
+    reg_def_use.def_used(EA_flags,Reg,EA_jmp,_),
+    arch.jump(EA_jmp),
+    arch.conditional(EA_jmp,CC).
+
+/**
+A pair of instructions that compares a register to an immediate and then
+conditionally jumps.
+*/
+.decl compare_and_jump_immediate(EA_cmp:address,EA_jmp:address,CC:condition_code,Reg:register,Immediate:number)
+
+// Branch instruction that uses the result of a compare-to-immediate
+compare_and_jump_immediate(EA_cmp,EA_jmp,CC,Reg,Immediate):-
+    flags_and_jump_pair(EA_cmp,EA_jmp,CC),
+    instruction_get_operation(EA_cmp,Operation),
+    arch.cmp_operation(Operation),
+    cmp_immediate_to_reg(EA_cmp,Reg,_,Immediate).
+
+// Branch instructions with built-in zero comparisons
+compare_and_jump_immediate(EA,EA,CC,Reg,0):-
+    instruction_get_operation(EA,Operation),
+    arch.cmp_zero_operation(Operation),
+    arch.jump(EA),
+    arch.conditional(EA,CC),
+    instruction_get_op(EA,_,Op),
+    (
+        // Explicit register
+        op_regdirect_contains_reg(Op,Reg)
+        ;
+        // Implicit register (e.g., Intel "JECXZ")
+        register_read(EA,RegIn),
+        reg_map(RegIn,Reg),
+        !op_regdirect_contains_reg(Op,Reg)
+    ).
+
+/**
+A pair of instructions that compares a register to another register and then
+conditionally jumps.
+*/
+.decl compare_and_jump_register(EA_cmp:address,EA_jmp:address,CC:condition_code,Reg1:register,Reg2:register)
+
+// cmp-and-branch pairs using a flags register
+compare_and_jump_register(EA_cmp,EA_jmp,CC,Reg1,Reg2):-
+    flags_and_jump_pair(EA_cmp,EA_jmp,CC),
+    cmp_reg_to_reg(EA_cmp,Reg1,Reg2).
+
+// Single instruction that compares and branches
+compare_and_jump_register(EA,EA,CC,Reg1,Reg2):-
+    cmp_reg_to_reg(EA,Reg1,Reg2),
+    arch.jump(EA),
+    arch.conditional(EA,CC).
+
+/**
+A pair of instructions that compares a memory location to an immediate and then
+conditionally jumps.
+*/
+.decl compare_and_jump_indirect(EA_cmp:address,EA_jmp:address,CC:condition_code,IndirectOp:operand_code,Immediate:number)
+
+compare_and_jump_indirect(EA_cmp,EA_jmp,CC,IndirectOp,Immediate):-
+    flags_and_jump_pair(EA_cmp,EA_jmp,CC),
+    instruction_get_operation(EA_cmp,CmpOperation),
+    arch.cmp_operation(CmpOperation),
+    instruction_get_op(EA_cmp,_,IndirectOp),
+    op_indirect(IndirectOp,_,_,_,_,_,_),
+    instruction_get_op(EA_cmp,_,ImmOp),
+    op_immediate(ImmOp,Immediate,_).
+
+/**
+Either "MIN" or "MAX"
+*/
+.type limit_type <: symbol
+
+/**
+Map condition codes to limit types
+*/
+.decl limit_type_map(CC:condition_code,BranchLT:limit_type,FallthroughLT:limit_type,BranchOffset:number,FallthroughOffset:number)
+
+limit_type_map("A","MIN","MAX",1,0).
+limit_type_map("G","MIN","MAX",1,0).
+limit_type_map("AE","MIN","MAX",0,-1).
+limit_type_map("GE","MIN","MAX",0,-1).
+limit_type_map("B","MAX","MIN",-1,0).
+limit_type_map("L","MAX","MIN",-1,0).
+limit_type_map("BE","MAX","MIN",0,1).
+limit_type_map("LE","MAX","MIN",0,1).
+
+/**
+An instruction at EA limits the value of Reg at some MIN or MAX value.
+
+From: the address that creates the limit
+To: the address at which the limit is active
+*/
+.decl value_reg_limit(From:address,To:address,Reg:register,Value:number,LimitType:limit_type)
+
+// Each comparison generates two limits - the fallthough case is limited one
+// way, and the branch case is limited the other.
+value_reg_limit(EA_jmp,EA_branch,Reg,BranchValue,BranchLT),
+value_reg_limit(EA_jmp,EA_fallthrough,Reg,FallthroughValue,FallthroughLT):-
+    compare_and_jump_immediate(_,EA_jmp,CC,Reg,Immediate),
+    track_register(Reg),
+    limit_type_map(CC,BranchLT,FallthroughLT,BranchOffset,FallthroughOffset),
+    direct_jump(EA_jmp,EA_branch),
+    may_fallthrough(EA_jmp,EA_fallthrough),
+    BranchValue = Immediate + BranchOffset,
+    FallthroughValue = Immediate + FallthroughOffset.
+
+// Detect comparisons where one register is defined as an immediate in the same block.
+value_reg_limit(EA_jmp,EA_branch,Reg,BranchValue,BranchLT),
+value_reg_limit(EA_jmp,EA_fallthrough,Reg,FallthroughValue,FallthroughLT):-
+    compare_and_jump_register(EA_cmp,EA_jmp,CC,Reg1,Reg2),
+    limit_type_map(CC,LT1,LT2,Offset1,Offset2),
+    (
+        ConstReg=Reg1,
+        Reg=Reg2,
+        BranchLT=LT1,
+        FallthroughLT=LT2,
+        BranchOffset=Offset1,
+        FallthroughOffset=Offset2
+        ;
+        ConstReg=Reg2,
+        Reg=Reg1,
+        // If the first register is the const, the offsets and limit types are swapped.
+        BranchLT=LT2,
+        FallthroughLT=LT1,
+        BranchOffset=Offset2,
+        FallthroughOffset=Offset1
+    ),
+    reg_def_use.block_last_def(EA_cmp,EA_regdef,ConstReg),
+    arch.move_reg_imm(EA_regdef,ConstReg,Immediate,_),
+    track_register(Reg),
+    direct_jump(EA_jmp,EA_branch),
+    may_fallthrough(EA_jmp,EA_fallthrough),
+    BranchValue = Immediate + BranchOffset,
+    FallthroughValue = Immediate + FallthroughOffset.
+
+/**
+Detect where indirect operand used in a comparison is unmodified afterward.
+*/
+.decl compare_and_jump_indirect_op_valid(EA_cmp:address,EA_jmp:address,EA:address,IndirectOp:operand_code,Steps:number)
+
+compare_and_jump_indirect_op_valid(EA_cmp,EA_jmp,EA_cmp,IndirectOp,0):-
+    compare_and_jump_indirect(EA_cmp,EA_jmp,_,IndirectOp,_).
+
+compare_and_jump_indirect_op_valid(EA_cmp,EA_jmp,EA,IndirectOp,Steps+1):-
+    // Propagate forward (hopefully) towards the jump.
+    // We don't support compare/jump pairs that require following complex CFG
+    // edges.
+    EA <= EA_jmp,
+    compare_and_jump_indirect_op_valid(EA_cmp,EA_jmp,Prev,IndirectOp,Steps),
+    Steps < 3,
+    may_fallthrough(Prev,EA),
+    code(EA),
+    (
+        // No store
+        !arch.memory_access("STORE",EA,_,_,_,_,_,_,_),
+        !arch.store_immediate(EA,_,_,_,_,_,_,_),
+        !arch.memory_access_aggregated("STORE",EA,_,_,_,_,_)
+        ;
+        // If there are memory-writes between cmp and jmp,
+        // they must be syntactically different from IndirectOp.
+        // NOTE: This is based on the assumption that as long as the memory
+        // operands are syntactically different, they do not alias.
+        // However, this is a possibly wrong assumption.
+        (
+            arch.memory_access("STORE",EA,_,_,_,_,_,_,_);
+            arch.store_immediate(EA,_,_,_,_,_,_,_);
+            arch.memory_access_aggregated("STORE",EA,_,_,_,_,_)
+        ),
+        instruction_get_op(EA,_,IndirectOp2),
+        IndirectOp2 != IndirectOp
+    ),
+    // The registers used in the indirect operand aren't modified, either.
+    op_indirect_mapped(IndirectOp,"NONE",RegBase_nn,RegIndex_nn,_,_,_),
+    reg_nonnull(RegBase_nn,RegBase),
+    !reg_def_use.def(EA,RegBase),
+    (
+        RegIndex_nn = "NONE"
+        ;
+        reg_nonnull(RegIndex_nn,RegIndex),
+        !reg_def_use.def(EA,RegIndex)
+    ).
+
+// Ad-hoc rule for basic indirect comparison cases where the value is moved to
+// a register right after the jump (either at the branch target or the
+// fallthrough).
+value_reg_limit(EA_target,EA_limited,Reg,Value,LimitType):-
+    compare_and_jump_indirect(EA_cmp,EA_jmp,CC,IndirectOp,Immediate),
+    limit_type_map(CC,BranchLT,FallthroughLT,BranchOffset,FallthroughOffset),
+    // Validate that the memory isn't modified between the comparison and jump.
+    // Difficult to do generally, but we can cover some common cases with
+    // compare_and_jump_indirect_op_valid.
+    compare_and_jump_indirect_op_valid(EA_cmp,EA_jmp,EA_jmp,IndirectOp,_),
+    (
+        direct_jump(EA_jmp,EA_target),
+        LimitType = BranchLT,
+        Value = Immediate + BranchOffset,
+        UNUSED(FallthroughLT), UNUSED(FallthroughOffset)
+        ;
+        may_fallthrough(EA_jmp,EA_target),
+        LimitType = FallthroughLT,
+        Value = Immediate + FallthroughOffset,
+        UNUSED(BranchLT), UNUSED(BranchOffset)
+    ),
+    // The value is loaded from this IndirectOp into a register immediately after the jump.
+    code(EA_target),
+    arch.load(EA_target,_,_,Reg,_,_,_,_),
+    track_register(Reg),
+    instruction_has_op(EA_target,IndirectOp),
+    may_fallthrough(EA_target,EA_limited),
+    code(EA_limited).
+
+/**
+Two live registers are a constant offset from each other at the end of a block.
+*/
+.decl correlated_live_reg(Block:address,Reg1:register,Reg2:register,Offset:number)
+
+correlated_live_reg(Block,DstReg,SrcReg,Offset):-
+    // simple arithmetic operation derives DstReg from SrcReg at OpEA
+    limit_reg_op(OpEA,DstReg,SrcReg,Offset),
+    reg_def_use.last_def_in_block(Block,OpEA,DstReg),
+    !reg_def_use.ambiguous_last_def_in_block(Block,DstReg),
+    (
+        // SrcReg defined in block, same def live at end of block and OpEA
+        reg_def_use.block_last_def(OpEA,SrcFrom,SrcReg),
+        !reg_def_use.ambiguous_block_last_def(OpEA,SrcReg),
+        reg_def_use.last_def_in_block(Block,SrcFrom,SrcReg),
+        !reg_def_use.ambiguous_last_def_in_block(Block,SrcReg)
+        ;
+        // SrcReg not defined in block
+        !reg_def_use.last_def_in_block(Block,_,SrcReg)
+    ).
+
+// If a comparison defines a limit for a register, and that register is known
+// to be derived from a different live register, we can define a limit for that
+// register as well. For example:
+//      lea EAX, DWORD PTR [R12-32]
+//      cmp AL, 90
+//      jbe .L_...
+// A limit for R12 can be derived the limit on RAX.
+value_reg_limit(EA_jmp,EA_limited,SrcReg,Value-Offset,LimitType):-
+    value_reg_limit(EA_jmp,EA_limited,DstReg,Value,LimitType),
+    block_last_instruction(Block,EA_jmp),
+    correlated_live_reg(Block,DstReg,SrcReg,Offset).
+
+/**
+A register is compared as NE or EQ and used for a conditional jump.
+*/
+.decl cmp_defines(EA_jmp:address,EA_dst:address,Reg:register)
+
+cmp_defines(EA_jmp,EA_dst,Reg):-
+    compare_and_jump_immediate(_,EA_jmp,"E",Reg,_),
+    direct_jump(EA_jmp,EA_dst).
+
+cmp_defines(EA_jmp,EA_dst,Reg):-
+    compare_and_jump_immediate(_,EA_jmp,"NE",Reg,_),
+    may_fallthrough(EA_jmp,EA_dst).
+
+/**
+Jumps where generating a value_reg_limit is not supported.
+*/
+.decl no_value_reg_limit(EA_jmp:address)
+
+// Ignored condition codes - all limits propagate through these types
+// of comparisons.
+no_value_reg_limit(EA_jmp):-
+    compare_and_jump_immediate(_,EA_jmp,CC,_,_),
+    (
+        CC="O";
+        CC="NO";
+        CC="P";
+        CC="PE";
+        CC="S";
+        CC="NS"
+    ).
+
+// Reg-reg comparisons
+no_value_reg_limit(EA_jmp):-
+    compare_and_jump_register(EA_cmp,EA_jmp,_,Reg1,Reg2),
+    (
+        // neither register is defined in this block
+        !reg_def_use.block_last_def(EA_cmp,_,Reg1),
+        !reg_def_use.block_last_def(EA_cmp,_,Reg2)
+        ;
+        // Reg1 defined, but not as an immediate.
+        reg_def_use.block_last_def(EA_cmp,EA,Reg1),
+        !arch.move_reg_imm(EA,Reg1,_,_),
+        !reg_def_use.block_last_def(EA_cmp,_,Reg2)
+        ;
+        // Reg2 defined, but not as an immediate.
+        reg_def_use.block_last_def(EA_cmp,EA,Reg2),
+        !arch.move_reg_imm(EA,Reg2,_,_),
+        !reg_def_use.block_last_def(EA_cmp,_,Reg1)
+        ;
+        // Both registers defined, but neither as an immediate.
+        reg_def_use.block_last_def(EA_cmp,EA,Reg1),
+        !arch.move_reg_imm(EA,Reg1,_,_),
+        reg_def_use.block_last_def(EA_cmp,_,Reg2),
+        !arch.move_reg_imm(EA,Reg2,_,_)
+    ).
+
+// Flags set by a non-compare instruction
+no_value_reg_limit(EA_jmp):-
+    flags_and_jump_pair(EA_cmp,EA_jmp,_),
+    instruction_get_operation(EA_cmp,Operation),
+    !arch.cmp_operation(Operation).
+
+.decl step_limit_small(Limit:unsigned)
+
+step_limit_small(3).
+
+/**
+Basic-block propagation of value_reg_limit
+
+From: the address that creates the limit
+To: the address at which the limit is active
+*/
+.decl last_value_reg_limit(From:address,To:address,Reg:register,Value:number,LimitType:limit_type,Steps:unsigned)
+
+last_value_reg_limit(From,To,Reg,Value,LimitType,0):-
+    value_reg_limit(From,To,Reg,Value,LimitType).
+
+// Compute the CFG edge reached by a propagated limit once per iteration.  The
+// conditions below used to repeat this four-way join for every alternative in
+// the disjunction.  More importantly, the block_next-delta versions joined a
+// new edge against every last_value_reg_limit tuple before checking its block.
+// Explicit plans make each semi-naive version start from its delta and follow
+// the indexed CFG path.
+.decl propagated_value_reg_limit_edge(
+    BlockEnd:address,
+    BlockNext:address,
+    Reg:register,
+    Value:number,
+    LimitType:limit_type,
+    Steps:unsigned
+)
+
+propagated_value_reg_limit_edge(
+    BlockEnd,BlockNext,PropagatedReg,PropagatedVal,PropagatedType,Steps
+):-
+    step_limit_small(StepLimit),
+    last_value_reg_limit(_,EA,PropagatedReg,PropagatedVal,PropagatedType,Steps),
+    Steps <= StepLimit,
+    code_in_block(EA,Block),
+    block_next(Block,BlockEnd,BlockNext),
+    !reg_def_use.defined_in_block(Block,PropagatedReg).
+
+.plan 0: (2,3,4,1), 1: (4,3,2,1)
+
+// If there is no conditional jump at this CFG edge, then there is no new
+// value_reg_limit.
+last_value_reg_limit(BlockEnd,BlockNext,Reg,Val,Type,Steps+1):-
+    propagated_value_reg_limit_edge(BlockEnd,BlockNext,Reg,Val,Type,Steps),
+    !conditional_jump(BlockEnd).
+
+// The conditional branch does not support generating value_reg_limit.
+last_value_reg_limit(BlockEnd,BlockNext,Reg,Val,Type,Steps+1):-
+    propagated_value_reg_limit_edge(BlockEnd,BlockNext,Reg,Val,Type,Steps),
+    no_value_reg_limit(BlockEnd).
+
+.plan 0: (1,2), 1: (2,1)
+
+// The comparison defines a different register.
+last_value_reg_limit(BlockEnd,BlockNext,PropagatedReg,Val,Type,Steps+1):-
+    propagated_value_reg_limit_edge(
+        BlockEnd,BlockNext,PropagatedReg,Val,Type,Steps
+    ),
+    cmp_defines(BlockEnd,BlockNext,Reg),
+    Reg != PropagatedReg.
+
+.plan 0: (1,2), 1: (2,1)
+
+// The comparison defines this register, but not for this path.
+last_value_reg_limit(BlockEnd,BlockNext,Reg,Val,Type,Steps+1):-
+    propagated_value_reg_limit_edge(BlockEnd,BlockNext,Reg,Val,Type,Steps),
+    cmp_defines(BlockEnd,DefinedNext,Reg),
+    BlockNext != DefinedNext.
+
+.plan 0: (1,2), 1: (2,1)
+
+// A compatible value_reg_limit exists for a different register.
+last_value_reg_limit(BlockEnd,BlockNext,PropagatedReg,Val,Type,Steps+1):-
+    propagated_value_reg_limit_edge(
+        BlockEnd,BlockNext,PropagatedReg,Val,Type,Steps
+    ),
+    value_reg_limit(BlockEnd,BlockNext,Reg,_,_),
+    Reg != PropagatedReg.
+
+.plan 0: (1,2), 1: (2,1)
+
+// A compatible value_reg_limit is a less restrictive maximum.
+last_value_reg_limit(BlockEnd,BlockNext,Reg,PropagatedVal,"MAX",Steps+1):-
+    propagated_value_reg_limit_edge(
+        BlockEnd,BlockNext,Reg,PropagatedVal,"MAX",Steps
+    ),
+    value_reg_limit(BlockEnd,BlockNext,Reg,Val,"MAX"),
+    PropagatedVal < Val.
+
+.plan 0: (1,2), 1: (2,1)
+
+// A compatible value_reg_limit is a less restrictive minimum.
+last_value_reg_limit(BlockEnd,BlockNext,Reg,PropagatedVal,"MIN",Steps+1):-
+    propagated_value_reg_limit_edge(
+        BlockEnd,BlockNext,Reg,PropagatedVal,"MIN",Steps
+    ),
+    value_reg_limit(BlockEnd,BlockNext,Reg,Val,"MIN"),
+    PropagatedVal > Val.
+
+.plan 0: (1,2), 1: (2,1)
+
+/**
+Move or arithmetic operation on a limited register
+*/
+.decl limit_reg_op(EA:address,DstReg:register,SrcReg:register,Offset:number)
+
+limit_reg_op(EA,DstReg,SrcReg,0):-
+    arch.move_reg_reg(EA,DstReg,SrcReg).
+
+limit_reg_op(EA,DstReg,SrcReg,Offset):-
+    arch.reg_arithmetic_operation(EA,DstReg,SrcReg,1,Offset).
+
+// Propagate through:
+// * move to a different register
+// * simple add or sub operation modifying a register that has a known limit
+last_value_reg_limit(EA_mov,EA_next,DstReg,PropagatedVal+Offset,PropagatedType,Steps+1):-
+    step_limit_small(StepLimit),
+    last_value_reg_limit(From,EA,SrcReg,PropagatedVal,PropagatedType,Steps),
+    Steps <= StepLimit,
+    code_in_block(EA,Block),
+    block_last_instruction(Block,BlockEnd),
+    limit_reg_op(EA_mov,DstReg,SrcReg,Offset),
+    EA <= EA_mov,
+    EA_mov <= BlockEnd,
+    code_in_block(EA_mov,Block),
+    // The limit for the move is placed on the next instruction, because that is
+    // where the limit becomes active. This is analagous to the limit propagated
+    // from a previous block being placed at the beginning of the new block.
+    (
+        EA_mov != BlockEnd, local_next(EA_mov,EA_next)
+        ;
+        EA_mov = BlockEnd, block_next(Block,BlockEnd,EA_next)
+    ),
+    (
+        // SrcReg is not previously defined in the block.
+        !reg_def_use.block_last_def(EA_mov,_,SrcReg),
+        UNUSED(From)
+        ;
+        // we are propagating the last_value_reg_limit from a previous move in the block.
+        reg_def_use.block_last_def(EA_mov,From,SrcReg)
+    ).

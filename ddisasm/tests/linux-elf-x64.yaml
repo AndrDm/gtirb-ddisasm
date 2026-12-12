@@ -1,0 +1,788 @@
+platform: Linux
+
+default: &default
+  path: examples
+  binary: ex
+
+  # Compilation configuration.
+  build: &default-build
+    c: ["gcc", "clang"]
+    cpp: ["g++", "clang++"]
+    optimizations: ["-O0", "-O1", "-O2", "-O3", "-Os"]
+    flags: []
+
+  # Test configuration.
+  test: &default-test
+    wrapper: null
+    strip_exe: "strip"
+    strip: false
+    skip: false
+    cfg_checks:
+      - unreachable
+      - unresolved_branch
+      - cfg_empty
+      - main_is_code
+      - decode_mode_matches_arch
+      - outgoing_edges
+      - edge_instruction_group
+      - cfg_completeness
+      - dangling_auxdata
+
+cpp: &default-cpp
+  <<: *default
+  test:
+    <<: *default-test
+    # some code is reachable only through exceptions
+    # virtual call are hard to resolve
+    cfg_checks:
+      #- unreachable
+      #- unresolved_branch
+      - cfg_empty
+      - main_is_code
+      - decode_mode_matches_arch
+      - outgoing_edges
+      - edge_instruction_group
+      - cfg_completeness
+
+test-strip-default: &test-strip-default
+  test:
+    strip_exe: "strip"
+    strip: true
+    # some startup code has register calls (e.g. through .init_array)
+    cfg_checks:
+      #- unreachable
+      #- unresolved_branch
+      - cfg_empty
+      - main_is_code
+      - decode_mode_matches_arch
+      - outgoing_edges
+      - edge_instruction_group
+      - cfg_completeness
+
+assembly: &assembly
+  <<: *default
+  path: examples/asm_examples
+  build:
+    c: ["gcc"]
+    cpp: ["g++"]
+    flags: []
+    optimizations: [""]
+
+c-object: &c-object
+  <<: *default
+  binary: ex.o
+
+  # TODO: clang and clang++
+  build:
+    c: ["gcc"]
+    cpp: ["g++"]
+    flags: ["--save-temps"]
+    optimizations: ["-O0", "-O1", "-O2", "-O3", "-Os"]
+
+  link:
+    linker: "gcc"
+    flags: []
+
+
+
+cpp-object: &cpp-object
+  <<: *c-object
+
+  link:
+    linker: "g++"
+
+  test:
+    <<: *default-test
+
+    # some code is reachable only through exceptions
+    # virtual call are hard to resolve
+    cfg_checks:
+    #  - unreachable
+    #  - unresolved_branch
+      - cfg_empty
+      - main_is_code
+      - decode_mode_matches_arch
+      - outgoing_edges
+      - edge_instruction_group
+      - cfg_completeness
+
+tests:
+
+  # ----------------------------------------------------------------------------
+  # Small C and C++ examples.
+  # ----------------------------------------------------------------------------
+  - name: ex1
+    <<: *default
+
+  - name: ex_2modulesPIC
+    <<: *default
+
+  - name: ex_confusing_data
+    <<: *default
+
+  - name: ex_copy_relo
+    <<: *default
+
+  - name: ex_emit_relocs
+    <<: *default
+      # Test configuration.
+    test:
+      <<: *default-test
+      # No cfg_completeness for this test
+      # This example has relocations that have already been resolved.
+      cfg_checks:
+        - unreachable
+        - unresolved_branch
+        - cfg_empty
+        - main_is_code
+        - decode_mode_matches_arch
+        - outgoing_edges
+        - edge_instruction_group
+      # - cfg_completeness
+
+
+  - name: ex_exceptions1
+    <<: *default-cpp
+
+  - name: ex_exceptions2
+    <<: *default-cpp
+
+  - name: ex_exceptions3
+    <<: *default-cpp
+
+  - name: ex_exceptions4
+    <<: *default-cpp
+
+  - name: ex_false_pointer_array
+    <<: *default
+
+  - name: ex_float
+    <<: *default
+
+  - name: ex_fprintf
+    <<: *default
+
+  - name: ex_getoptlong
+    <<: *default
+
+  - name: ex_init_array
+    <<: *default-cpp
+    build:
+      <<: *default-build
+      # Testing one version is enough.
+      optimizations: ["-O0"]
+
+  - name: ex_memberPointer
+    <<: *default-cpp
+
+  - name: ex_noreturn
+    <<: *default
+    test:
+      <<: *default-test
+      # noreturn may result in unreachable code.
+      cfg_checks:
+      # - unreachable
+        - unresolved_branch
+        - cfg_empty
+        - main_is_code
+        - decode_mode_matches_arch
+        - outgoing_edges
+        - edge_instruction_group
+        - cfg_completeness
+
+  - name: ex_pointerReattribution
+    <<: *default
+
+  - name: ex_pointerReattribution3
+    <<: *default
+
+  - name: ex_stat
+    <<: *default
+
+  - name: ex_struct
+    <<: *default
+
+  - name: ex_switch
+    <<: *default
+
+  - name: ex_uninitialized_data
+    <<: *default
+
+  - name: ex_virtualDispatch
+    <<: *default-cpp
+
+  - name: ex_thread_local
+    <<: *default
+
+  - name: ex_threads
+    <<: *default-cpp
+
+  - name: ex_dynamic_tls
+    <<: *default
+    binary: fun.so
+
+  - name: ex_dynamic_tls
+    <<: *default
+    binary: fun_initial_exec.so
+
+  - name: ex_dynamic_tls
+    <<: *default
+    binary: fun.so
+    build:
+      <<: *default-build
+      c: ["gcc"]
+      cpp: ["g++"]
+      flags: ["-mtls-dialect=gnu2"]
+
+    test:
+      <<: *default-test
+      # TODO: Revise TLS-related cfg edges
+      cfg_checks:
+        # - unreachable
+        #- unresolved_branch
+        - cfg_empty
+        - main_is_code
+        - decode_mode_matches_arch
+        - outgoing_edges
+        - edge_instruction_group
+        #- cfg_completeness
+
+  - name: ex_dynamic_tls2
+    <<: *default
+    binary: fun.so
+
+  - name: ex_call_once
+    <<: *default-cpp
+
+  - name: ex_imported_tls_syms
+    <<: *default-cpp
+
+  - name: ex_data_limit
+    <<: *default
+    binary: ex
+    reassemble:
+      # 0x500000 is to make the addresses of .text and .data changed from the
+      # original.
+      flags: ["fun.so", "-Wl,-Ttext=0x500000"]
+
+  - name: ex_symbol_selection
+    <<: *default
+    binary: fun.so
+
+  # ----------------------------------------------------------------------------
+  # Static examples
+  # ----------------------------------------------------------------------------
+  - name: ex1
+    <<: *default
+    build:
+      flags: ["-static","-no-pie"]
+      c: ["gcc"]
+      cpp: ["g++"]
+      optimizations: ["-O0"]
+    test:
+      strip_exe: "strip"
+      strip: false
+      # CFG checks on static binaries is pretty slow, and a lot of failures (false positives?) in library code.
+      cfg_checks: []
+
+  # # stripped version
+  - name: ex1
+    <<: *default
+    <<: *test-strip-default
+    build:
+      flags: ["-static", "-no-pie"]
+      c: ["gcc"]
+      cpp: ["g++"]
+      optimizations: ["-O0"]
+    test:
+      strip_exe: "strip"
+      strip: true
+      # CFG checks on static binaries is pretty slow, and a lot of failures (false positives?) in library code.
+      cfg_checks: []
+
+  # ----------------------------------------------------------------------------
+  # Small C and C++ examples (stripped).
+  # ----------------------------------------------------------------------------
+  - name: ex1
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_2modulesPIC
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_confusing_data
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_copy_relo
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_exceptions1
+    <<: *default-cpp
+    <<: *test-strip-default
+
+  - name: ex_exceptions2
+    <<: *default-cpp
+    <<: *test-strip-default
+
+  - name: ex_exceptions3
+    <<: *default-cpp
+    <<: *test-strip-default
+
+  - name: ex_exceptions4
+    <<: *default-cpp
+    <<: *test-strip-default
+
+  - name: ex_false_pointer_array
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_float
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_fprintf
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_getoptlong
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_memberPointer
+    <<: *default-cpp
+    <<: *test-strip-default
+
+  - name: ex_noreturn
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_pointerReattribution
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_pointerReattribution2
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_pointerReattribution3
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_stat
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_struct
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_switch
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_uninitialized_data
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_virtualDispatch
+    <<: *default-cpp
+    <<: *test-strip-default
+
+  - name: ex_thread_local
+    <<: *default
+    <<: *test-strip-default
+
+  - name: ex_dynamic_tls
+    <<: *default
+    <<: *test-strip-default
+    binary: fun.so
+
+  - name: ex_dynamic_tls
+    <<: *default
+    <<: *test-strip-default
+    binary: fun_initial_exec.so
+
+  - name: ex_dynamic_tls2
+    <<: *default
+    <<: *test-strip-default
+    binary: fun.so
+
+  - name: ex_data_limit
+    <<: *default
+    <<: *test-strip-default
+    reassemble:
+      # 0x500000 is to make the addresses of .text and .data changed from the
+      # original.
+      flags: ["fun.so", "-Wl,-Ttext=0x500000"]
+
+  - name: ex_symbol_selection
+    <<: *default
+    <<: *test-strip-default
+    binary: fun.so
+
+  # ----------------------------------------------------------------------------
+  # Assembly examples.
+  # ----------------------------------------------------------------------------
+  - name: ex_pointerReattribution3
+    <<: *assembly
+
+  - name: ex_pointerReattribution3_clang
+    <<: *assembly
+
+  - name: ex_pointerReattribution3_clang
+    <<: *assembly
+    build:
+      c: ["gcc"]
+      cpp: ["g++"]
+      flags: ["-pie"]
+      optimizations: [""]
+
+  - name: ex_weird_sections
+    <<: *assembly
+
+  - name: ex_relative_jump_tables
+    <<: *assembly
+
+  - name: ex_relative_jump_tables2
+    <<: *assembly
+
+  - name: ex_relative_jump_tables3
+    <<: *assembly
+
+  - name: ex_relative_switch
+    <<: *assembly
+
+  - name: ex_relative_switch_sizes
+    <<: *assembly
+
+  - name: ex_switch_in_code
+    <<: *assembly
+
+  - name: ex_switch_in_code2
+    <<: *assembly
+
+  - name: ex_switch_in_code3
+    <<: *assembly
+
+  - name: ex_switch_in_code5
+    <<: *assembly
+
+  - name: ex_switch_cdqe
+    <<: *assembly
+
+  - name: ex_loop_instructions
+    <<: *assembly
+
+  - name: ex_data_access
+    <<: *assembly
+    test:
+      <<: *default-test
+      cfg_checks: []
+
+  - name: ex_enclosed_instr
+    <<: *assembly
+    test:
+      <<: *default-test
+      cfg_checks: []
+
+  - name: ex_two_data_accesses
+    <<: *assembly
+    test:
+      <<: *default-test
+      cfg_checks: []
+
+  - name: ex_overlapping_nops
+    <<: *assembly
+    test:
+      <<: *default-test
+      cfg_checks: []
+
+  - name: ex_noreturn_use_def
+    <<: *assembly
+    test:
+      <<: *default-test
+      # this example has some intentional unreachable code.
+      cfg_checks: []
+
+  - name: ex_synchronous_access3
+    <<: *assembly
+
+  - name: ex_plt_nop
+    <<: *assembly
+    flags: ["-no-pie", "-nostartfiles"]
+
+  - name: ex_boundary_sym_expr2
+    <<: *assembly
+
+  - name: ex_tls
+    <<: *assembly
+    binary: fun.so
+
+  - name: ex_exceptions5
+    <<: *assembly
+
+  - name: ex_tls_local_exec
+    <<: *assembly
+
+  - name: ex_sym_minus_sym
+    <<: *assembly
+    test:
+      <<: *default-test
+      cfg_checks: []
+
+  - name: ex_referred_string
+    <<: *assembly
+
+  - name: ex_symbol_selection3
+    <<: *assembly
+    build:
+      c: ["gcc"]
+      cpp: ["g++"]
+      flags: ["-pie"]
+      optimizations: [""]
+    reassemble:
+      flags: ["-Wl,-T,linker-script.reassemble.ld"]
+
+  - name: ex_symbol_selection3
+    <<: *assembly
+    build:
+      c: ["gcc"]
+      cpp: ["g++"]
+      flags: ["-no-pie"]
+      optimizations: [""]
+    reassemble:
+      flags: ["-Wl,-T,linker-script.reassemble.ld"]
+
+  - name: ex_symbol_selection5
+    <<: *assembly
+
+  # ----------------------------------------------------------------------------
+  # Assembly examples. (stripped)
+  # ----------------------------------------------------------------------------
+  - name: ex_pointerReattribution3
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_pointerReattribution3_clang
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_pointerReattribution3_pie
+    <<: *assembly
+    <<: *test-strip-default
+    build:
+      c: ["gcc"]
+      cpp: ["g++"]
+      flags: ["-pie"]
+      optimizations: [""]
+
+  - name: ex_weird_sections
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_relative_jump_tables
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_relative_jump_tables2
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_relative_jump_tables3
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_relative_switch
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_relative_switch_through_stack
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_relative_switch_sizes
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_switch_in_code
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_switch_in_code2
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_switch_in_code3
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_loop_instructions
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_synchronous_access
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_synchronous_access3
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_fde_entry
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_boundary_sym_expr2
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_tls
+    <<: *assembly
+    <<: *test-strip-default
+    binary: fun.so
+
+  - name: ex_exceptions5
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_tls_local_exec
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_sym_minus_sym
+    <<: *assembly
+    <<: *test-strip-default
+    test:
+      <<: *default-test
+      cfg_checks: []
+
+  - name: ex_referred_string
+    <<: *assembly
+    <<: *test-strip-default
+
+  - name: ex_symbol_selection3
+    <<: *assembly
+    <<: *test-strip-default
+    build:
+      c: ["gcc"]
+      cpp: ["g++"]
+      flags: ["-pie"]
+      optimizations: [""]
+    reassemble:
+      flags: ["-Wl,-T,linker-script.reassemble.ld"]
+
+  - name: ex_symbol_selection3
+    <<: *assembly
+    <<: *test-strip-default
+    build:
+      c: ["gcc"]
+      cpp: ["g++"]
+      flags: ["-no-pie"]
+      optimizations: [""]
+    reassemble:
+      flags: ["-Wl,-T,linker-script.reassemble.ld"]
+
+  - name: ex_symbol_selection5
+    <<: *assembly
+    <<: *test-strip-default
+
+  # ----------------------------------------------------------------------------
+  # Relocatable ELF objects (.o).
+  # ----------------------------------------------------------------------------
+  - name: ex1
+    <<: *c-object
+
+  - name: ex_confusing_data
+    <<: *c-object
+
+  # TODO:
+  # - name: ex_exceptions1
+  #   <<: *cpp-object
+
+  # TODO:
+  # - name: ex_exceptions2
+  #   <<: *cpp-object
+
+  # TODO:
+  # - name: ex_exceptions3
+  #   <<: *cpp-object
+
+  # TODO:
+  # - name: ex_exceptions4
+  #   <<: *cpp-object
+
+  - name: ex_false_pointer_array
+    <<: *c-object
+
+    test:
+      <<: *default-test
+      # function pointer are not well resolved in object files
+      cfg_checks:
+      # - unreachable
+      # - unresolved_branch
+        - cfg_empty
+        - main_is_code
+        - decode_mode_matches_arch
+        - outgoing_edges
+        - edge_instruction_group
+        - cfg_completeness
+
+  - name: ex_float
+    <<: *c-object
+
+  - name: ex_fprintf
+    <<: *c-object
+
+  - name: ex_getoptlong
+    <<: *c-object
+
+  - name: ex_memberPointer
+    <<: *cpp-object
+
+  - name: ex_noreturn
+    <<: *c-object
+
+  - name: ex_pointerReattribution
+    <<: *c-object
+
+  - name: ex_pointerReattribution2
+    <<: *c-object
+
+  - name: ex_pointerReattribution3
+    <<: *c-object
+
+  - name: ex_stat
+    <<: *c-object
+
+  - name: ex_struct
+    <<: *c-object
+
+  - name: ex_switch
+    <<: *c-object
+
+  - name: ex_uninitialized_data
+    <<: *c-object
+
+  - name: ex_virtualDispatch
+    <<: *cpp-object
+
+  - name: ex_thread_local
+    <<: *c-object
+
+  - name: ex_threads
+    <<: *cpp-object
+    link:
+      linker: "g++"
+      flags: ["-lpthread"]
+
+# Tests with special flags
+
+  - name: ex1
+    <<: *default
+    build:
+      <<: *default-build
+      # Test example without PLT
+      flags: ["-fno-plt"]

@@ -1,0 +1,464 @@
+//===- jump_tables.dl ---------------------------------------*- datalog -*-===//
+//
+//  Copyright (C) 2019-2023 GrammaTech, Inc.
+//
+//  This code is licensed under the GNU Affero General Public License
+//  as published by the Free Software Foundation, either version 3 of
+//  the License, or (at your option) any later version. See the
+//  LICENSE.txt file in the project root for license terms or visit
+//  https://www.gnu.org/licenses/agpl.txt.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+//  GNU Affero General Public License for more details.
+//
+//  This project is sponsored by the Office of Naval Research, One Liberty
+//  Center, 875 N. Randolph Street, Arlington, VA 22203 under contract #
+//  N68335-17-C-0700.  The content of the information does not necessarily
+//  reflect the position or policy of the Government and no official
+//  endorsement should be inferred.
+//
+//===----------------------------------------------------------------------===//
+/**
+PE-specific pre-code-inference jump table rules
+*/
+
+// instructions just before a potential jump table
+.decl jump_table_prelude(EA:address,Steps:unsigned)
+
+jump_table_prelude(EA,0):-
+    reg_jump(EA,_),
+    possible_ea(EA).
+
+jump_table_prelude(EA,0):-
+    reg_call(EA,_),
+    possible_ea(EA).
+
+jump_table_prelude(EA_prev,Steps+1):-
+    jump_table_prelude(EA,Steps), Steps < 6,
+    must_fallthrough(EA_prev,EA).
+
+// lea R8,QWORD PTR [$L_180016d58]  ; load offset-table
+// mov R8,QWORD PTR [R8+RDX*8-16]   ; index into offset-table
+// lea R9,QWORD PTR [$L_180015e50]  ; load base address
+// add R8,R9
+// call R8
+// Detect potential label-relative offset table before data analyses.
+relative_address_start(Table,8,Ref,Dest,"first"):-
+    // loads table address
+    jump_table_prelude(EA1,_),
+    take_address(EA1,Table),
+    next(EA1,EA2),
+    // indexes table
+    arch.load(EA2,_,_,_,_,_,_,_),
+    next(EA2,EA3),
+    // loads reference address
+    take_address(EA3,Ref),
+    data_word(Table,8,Diff),
+    RefSigned = as(Ref,number),
+    Dest = as(RefSigned + Diff,address),
+    possible_ea(Dest).
+
+// mov ECX,DWORD PTR [R9+R8*4+(IMAGEREL N_1a050)]
+relative_address_start(ImageBase+OffsetUnsigned,MultUnsigned,ImageBase,Dest,"first"):-
+    base_address(ImageBase),
+    jump_table_prelude(EA,_),
+    instruction_get_operation(EA,"MOV"),
+    instruction_get_src_op(EA,_,Op),
+    op_indirect_mapped(Op,_,RegBase,RegIndex,Mult,Offset,SizeBytes), Offset > 0,
+    MultUnsigned = as(Mult, unsigned),
+    OffsetUnsigned = as(Offset,unsigned),
+    MultUnsigned = SizeBytes,
+    RegBase != "NONE", RegIndex != "NONE",
+    (MultUnsigned = 4; MultUnsigned = 8),
+    data_word(ImageBase+OffsetUnsigned,MultUnsigned,Diff),
+    ImageBaseSigned = as(ImageBase, number),
+    Dest = as(ImageBaseSigned + Diff,address),
+    possible_ea(Dest).
+
+#include "inline_rva_switch.dl"
+
+// Recover the same PE32+ dispatch form after code selection without relying
+// on an analyzer DATA xref or on an immediately adjacent ImageBase LEA:
+//
+//   movzx index32, BYTE PTR [image_base + index*1 + IndexTableRva]
+//   mov   value32, DWORD PTR [image_base + index*4 + TableRva]
+//   add   value64, image_base
+//   jmp   value64
+//
+// This late relation does not participate in interval scheduling.  It only
+// describes still-empty RVA fields in already selected code/data.  The proof
+// is deliberately redundant: exact adjacent register flow, native disp32
+// bytes, two nearby table starts in the same executable section, at least two
+// selected instruction targets, and in-range leading selector bytes.  This
+// admits carried nonvolatile ImageBase registers after an earlier indirect
+// dispatch while rejecting an arbitrary scale-four memory load.
+.decl pe_x64_native_inline_rva_consumer_shape(
+    IndexLoad:address,TableLoad:address,Jump:address,
+    IndexField:address,TableField:address,
+    IndexTable:address,Table:address)
+
+pe_x64_native_inline_rva_consumer_shape(
+    IndexLoad,TableLoad,Jump,IndexField,TableField,IndexTable,Table):-
+    binary_format("PE"),
+    binary_isa("X64"),
+    base_address(ImageBase),
+    arch.load(IndexLoad,IndexSrcOp,_,IndexReg,
+              IndexBaseNullable,IndexRegNullable,1,IndexRva),
+    instruction_get_operation(IndexLoad,"MOVZX"),
+    instruction_memory_access_size(IndexLoad,IndexSrcOp,1),
+    pe_x64_inline_rva_qword_address(IndexLoad,IndexSrcOp),
+    arch.load(TableLoad,TableSrcOp,_,ValueReg,
+              TableBaseNullable,TableIndexNullable,4,TableRva),
+    instruction_get_operation(TableLoad,"MOV"),
+    instruction_memory_access_size(TableLoad,TableSrcOp,4),
+    pe_x64_inline_rva_qword_address(TableLoad,TableSrcOp),
+    reg_nonnull(TableBaseNullable,BaseReg),
+    reg_nonnull(TableIndexNullable,IndexReg),
+    (
+        reg_nonnull(IndexBaseNullable,BaseReg),
+        reg_nonnull(IndexRegNullable,IndexReg)
+        ;
+        reg_nonnull(IndexRegNullable,BaseReg),
+        reg_nonnull(IndexBaseNullable,IndexReg)
+    ),
+    BaseReg != IndexReg,
+    BaseReg != ValueReg,
+    next(IndexLoad,TableLoad),
+    next(TableLoad,Add),
+    pe_x64_inline_rva_full_width_add(Add,ValueReg,BaseReg),
+    next(Add,Jump),
+    reg_jump(Jump,ValueReg),
+    IndexRva > 0,
+    TableRva > 0,
+    IndexTable = ImageBase + as(IndexRva,unsigned),
+    Table = ImageBase + as(TableRva,unsigned),
+    Table + 8 <= IndexTable,
+    IndexTable - Table <= 65536,
+    loaded_section(TableBegin,TableEnd,TableSection),
+    code_section(TableSection),
+    TableBegin <= Table,
+    IndexTable < TableEnd,
+    instruction_displacement_offset(IndexLoad,IndexSrcOp,IndexDispOffset,4),
+    instruction_displacement_offset(TableLoad,TableSrcOp,TableDispOffset,4),
+    IndexField = IndexLoad + IndexDispOffset,
+    TableField = TableLoad + TableDispOffset,
+    !relocation(IndexField,_,_,_,_,_,_),
+    !relocation(TableField,_,_,_,_,_,_),
+    data_uword(IndexField,4,IndexRawRva),
+    data_uword(TableField,4,TableRawRva),
+    IndexTable = ImageBase + IndexRawRva,
+    Table = ImageBase + TableRawRva.
+
+// Keep the original selected-code requirement for the ordinary Souffle path.
+// The shape relation above is also exported for a final-topology validation:
+// some complete consumer blocks are selected only by the later C++ recovery.
+.decl pe_x64_native_inline_rva_consumer(
+    IndexLoad:address,TableLoad:address,Jump:address,
+    IndexField:address,TableField:address,
+    IndexTable:address,Table:address)
+
+pe_x64_native_inline_rva_consumer(
+    IndexLoad,TableLoad,Jump,IndexField,TableField,IndexTable,Table):-
+    pe_x64_native_inline_rva_consumer_shape(
+        IndexLoad,TableLoad,Jump,IndexField,TableField,IndexTable,Table),
+    next(TableLoad,Add),
+    code_in_block(IndexLoad,Block),
+    code_in_block(TableLoad,Block),
+    code_in_block(Add,Block),
+    code_in_block(Jump,Block).
+
+// Some exact target CodeBlocks are restored by the C++ post-processing passes
+// after Souffle has reached its fixed point.  Preserve the already proven
+// consumer geometry so a final, fill-only pass can revalidate its table against
+// the completed GTIRB topology.  This relation deliberately does not claim
+// that the table itself is valid; the late pass must independently prove every
+// accepted entry and selector bound before materializing any expression.
+.decl pe_x64_native_inline_rva_consumer_candidate(
+    IndexLoad:address,TableLoad:address,Jump:address,
+    IndexField:address,TableField:address,
+    IndexTable:address,Table:address)
+.output pe_x64_native_inline_rva_consumer_candidate
+
+pe_x64_native_inline_rva_consumer_candidate(
+    IndexLoad,TableLoad,Jump,IndexField,TableField,IndexTable,Table):-
+    pe_x64_native_inline_rva_consumer_shape(
+        IndexLoad,TableLoad,Jump,IndexField,TableField,IndexTable,Table).
+
+// Recover an image-relative variant dispatch whose selector is already held
+// in an object/stack byte rather than loaded from a neighboring selector
+// table:
+//
+//   movsx/movzx index64, BYTE PTR [...]
+//   mov          value32, DWORD PTR [image_base + index64*4 + TableRva]
+//   add          value64, image_base
+//   jmp          value64
+//
+// The raw TableRva is only a candidate here.  The late C++ pass must prove
+// that it names an existing data-owned run of image-relative expressions and
+// that the first two entries resolve to exact executable instructions before
+// filling the displacement slot.  Keeping that proof out of this relation
+// avoids turning arbitrary scale-four structure accesses into addresses.
+.decl pe_x64_native_variant_rva_consumer_candidate(
+    IndexLoad:address,TableLoad:address,Add:address,Jump:address,
+    TableField:address,Table:address)
+.output pe_x64_native_variant_rva_consumer_candidate
+
+pe_x64_native_variant_rva_consumer_candidate(
+    IndexLoad,TableLoad,Add,Jump,TableField,Table):-
+    binary_format("PE"),
+    binary_isa("X64"),
+    base_address(ImageBase),
+    arch.load(IndexLoad,IndexSrcOp,_,IndexReg,_,_,1,_),
+    (
+        instruction_get_operation(IndexLoad,"MOVSX");
+        instruction_get_operation(IndexLoad,"MOVZX")
+    ),
+    instruction_memory_access_size(IndexLoad,IndexSrcOp,1),
+    arch.load(TableLoad,TableSrcOp,_,ValueReg,
+              TableBaseNullable,TableIndexNullable,4,TableRva),
+    instruction_get_operation(TableLoad,"MOV"),
+    instruction_memory_access_size(TableLoad,TableSrcOp,4),
+    pe_x64_inline_rva_qword_address(TableLoad,TableSrcOp),
+    reg_nonnull(TableBaseNullable,BaseReg),
+    reg_nonnull(TableIndexNullable,IndexReg),
+    BaseReg != IndexReg,
+    next(IndexLoad,TableLoad),
+    next(TableLoad,Add),
+    pe_x64_inline_rva_full_width_add(Add,ValueReg,BaseReg),
+    next(Add,Jump),
+    reg_jump(Jump,ValueReg),
+    TableRva > 0,
+    Table = ImageBase + as(TableRva,unsigned),
+    loaded_section(TableBegin,TableEnd,TableSection),
+    code_section(TableSection),
+    TableBegin <= Table,
+    Table + 8 <= TableEnd,
+    instruction_displacement_offset(
+        TableLoad,TableSrcOp,TableDispOffset,4),
+    TableField = TableLoad + TableDispOffset,
+    !relocation(TableField,_,_,_,_,_,_),
+    data_uword(TableField,4,TableRawRva),
+    Table = ImageBase + TableRawRva.
+
+.decl pe_x64_native_inline_rva_start(
+    Jump:address,IndexTable:address,Table:address)
+
+pe_x64_native_inline_rva_start(Jump,IndexTable,Table):-
+    pe_x64_native_inline_rva_consumer(
+        _,_,Jump,_,_,IndexTable,Table),
+    pe_x64_inline_rva_switch_target(Table,Target0),
+    pe_x64_inline_rva_switch_target(Table+4,Target1),
+    code(Target0),
+    code(Target1).
+
+.decl pe_x64_native_inline_rva_entry(
+    Jump:address,IndexTable:address,Table:address,
+    EA:address,Target:address)
+
+pe_x64_native_inline_rva_entry(Jump,IndexTable,Table,Table,Target):-
+    pe_x64_native_inline_rva_start(Jump,IndexTable,Table),
+    pe_x64_inline_rva_switch_target(Table,Target),
+    code(Target),
+    !relocation(Table,_,_,_,_,_,_).
+
+pe_x64_native_inline_rva_entry(Jump,IndexTable,Table,EA+4,Target):-
+    pe_x64_native_inline_rva_entry(Jump,IndexTable,Table,EA,_),
+    // The complete next DWORD, not merely its starting byte, must precede
+    // the selector table.  An unaligned selector table may begin one byte
+    // after the preceding padding byte; accepting that padding as the start
+    // of another RVA consumes three selector bytes and creates an expression
+    // spanning independent one-byte data blocks.
+    EA + 8 <= IndexTable,
+    pe_x64_inline_rva_switch_target(EA+4,Target),
+    code(Target),
+    !relocation(EA+4,_,_,_,_,_,_).
+
+.decl pe_x64_native_inline_rva_table(
+    Jump:address,IndexTable:address,Table:address,Size:unsigned)
+
+pe_x64_native_inline_rva_table(Jump,IndexTable,Table,Size):-
+    pe_x64_native_inline_rva_start(Jump,IndexTable,Table),
+    pe_x64_native_inline_rva_entry(Jump,IndexTable,Table,Last,_),
+    !pe_x64_native_inline_rva_entry(
+        Jump,IndexTable,Table,Last+4,_),
+    Size = as(Last + 4 - Table,unsigned),
+    EntryCount = Size / 4,
+    data_byte(IndexTable,Selector0),
+    data_byte(IndexTable+1,Selector1),
+    Selector0 < EntryCount,
+    Selector1 < EntryCount.
+
+// SourceInCode and TargetIsCode are explicit so the C++ fill-only pass can
+// independently enforce the selected GTIRB ownership class for every slot.
+.decl pe_x64_native_inline_rva_field(
+    Source:address,Target:address,
+    SourceInCode:unsigned,TargetIsCode:unsigned)
+.output pe_x64_native_inline_rva_field
+
+pe_x64_native_inline_rva_field(IndexField,IndexTable,1,0):-
+    pe_x64_native_inline_rva_consumer(
+        _,_,Jump,IndexField,_,IndexTable,Table),
+    pe_x64_native_inline_rva_table(Jump,IndexTable,Table,_).
+
+pe_x64_native_inline_rva_field(TableField,Table,1,0):-
+    pe_x64_native_inline_rva_consumer(
+        _,_,Jump,_,TableField,IndexTable,Table),
+    pe_x64_native_inline_rva_table(Jump,IndexTable,Table,_).
+
+pe_x64_native_inline_rva_field(EA,Target,0,1):-
+    pe_x64_native_inline_rva_table(Jump,IndexTable,Table,_),
+    pe_x64_native_inline_rva_entry(
+        Jump,IndexTable,Table,EA,Target).
+
+// Find jump tables with corresponding single-byte index tables.
+//   i.e.  movzx REG,byte ptr [REG+IndexTableStart]
+//         jmp dword ptr [REG*4+AddressTableStart]
+// These reference two tables such as:
+//    TableStart       DWORD AAAA
+//                     DWORD BBBB
+//                            ...
+//    IndexTableStart  BYTE  N
+//                            ...
+//  Where the DWORD values are addresses and BYTE values are offsets into
+//  the DWORD table.
+relative_address_start(IndexTableStart,1,TableStart,Dest,"first"):-
+    arch.pointer_size(Pt_size),
+    Mult = as(Pt_size,number),
+    // Existing address table,
+    relative_address_start(TableStart,Pt_size,_,_,_),
+    op_indirect(Op_jmp,_,_,_,Mult,as(TableStart,number),_),
+    pe_reverse_operand_match("JUMP",EA_jmp,_,Op_jmp,_,_),
+    // Offset by an index loaded in a previous instruction.
+    // TODO: Sometimes arguments are pushed before the JMP.
+    (
+        next(EA_mov,EA_jmp)
+        ;
+        next(EA_pop1,EA_jmp), !arch.memory_access("LOAD",EA_pop1,_,_,_,_,_,_,_),
+        next(EA_mov,EA_pop1)
+        ;
+        next(EA_pop2,EA_jmp), !arch.memory_access("LOAD",EA_pop2,_,_,_,_,_,_,_),
+        next(EA_pop1,EA_pop2), !arch.memory_access("LOAD",EA_pop1,_,_,_,_,_,_,_),
+        next(EA_mov,EA_pop1)
+    ),
+    arch.load(EA_mov,_,_,_,_,_,_,_),
+    instruction_get_op(EA_mov,_,Op_mov),
+    op_indirect(Op_mov,_,_,_,1,Offset0,1),
+    // Sometimes, the offset value is off-by-4 from the actual index table.
+    // This is a heuristic to handle such case.
+    (
+        Offset = Offset0
+        ;
+        Offset = Offset0+4
+    ),
+    IndexTableStart = as(Offset,address),
+    // Dest = AddressTable[Index]
+    data_byte(IndexTableStart,Byte),
+    Dest = TableStart + Byte*4.
+
+// Detect potential byte-offset, indirect jump-table index tables before data analyses.
+// These are like those above but with the additional __ImageBase base register.
+// lea R14,[__ImageBase]
+// ...
+// movsxd RAX,EDX
+// movzx EAX,BYTE PTR [R14+RAX*1+(IMAGEREL IndexTableStart)]
+// mov ECX,DWORD PTR [R14+RAX*4+(IMAGEREL BaseRelativeAddressTableStart)]
+// add RCX,R14
+// jmp RCX
+relative_address_start(Table,1,Ref,Dest,"first"):-
+    base_address(ImageBase),
+    // base-relative table address load and index
+    arch.load(EA1,_,_,_,_,_,_,_),
+    instruction_get_src_op(EA1,_,Op1),
+    op_indirect(Op1,_,_,_,1,Offset1,1), Offset1 > 0,
+    Table = ImageBase+as(Offset1,unsigned),
+    data_byte(Table,Byte),
+    // loads base-relative reference address
+    next(EA1,EA2),
+    instruction_get_src_op(EA2,_,Op2),
+    op_indirect(Op2,_,_,_,4,Offset2,4), Offset2 > 0,
+    Ref = ImageBase+as(Offset2,unsigned),
+    Dest = Ref + Byte.
+
+// Find the simplest form of jump table.
+//   i.e.  jmp dword ptr [REG*4 + TableStart]
+relative_address_start(TableStart,Size,0,Dest,"first"):-
+    indirect_jump(EA),
+    instruction_get_op(EA,_,Op),
+    // Table starts at the Offset in operand.
+    op_indirect(Op,"NONE","NONE",_,Mult,Offset,_),
+    Size = as(Mult,unsigned),
+    TableStart = as(Offset,address),
+    // Table entry is the complete Dest address.
+    data_word(TableStart,Size,TableEntry),
+    Dest = as(TableEntry,address),
+    arch.pointer_size(Pt_size), Pt_size = Size,
+    possible_ea(Dest),
+    // Check on the second entry as well.
+    // This is based on the assumption that a jump-table consists of
+    // multiple entries.
+    data_word(TableStart+Size,Size,TableEntry2),
+    Dest2 = as(TableEntry2,address),
+    possible_ea(Dest2).
+
+// Find the simplest form of jump table with moved label.
+//   i.e.  jmp dword ptr [REG*4 + TableStart - Mult]
+relative_address_start(TableStart,Size,0,Dest1,"first"):-
+    padded_rel_addr_start(_,_,TableStart,_,Dest1,Dest2),
+    arch.pointer_size(Size),
+    possible_ea(Dest1),
+    possible_ea(Dest2).
+
+// lea REG, TableStart
+// mov REG, dword ptr [REG + REG2*4 - 8]
+// call REG
+relative_address_start(TableStart,4,0,Dest,"first"):-
+    instruction(EA_load,_,_,"LEA",Op,_,_,_,_,_),
+    op_indirect(Op,"NONE","NONE","NONE",_,Offset,_),
+    TableStart = as(Offset,address),
+    data_word(TableStart,4,TableEntry),
+    Dest = as(TableEntry,address),
+    possible_ea(Dest),
+    // Check on the second entry as well.
+    // This is based on the assumption that a jump-table consists of
+    // multiple entries.
+    data_word(TableStart+4,4,TableEntry2),
+    Dest2 = as(TableEntry2,address),
+    possible_ea(Dest2),
+
+    next(EA_load,EA_mov),
+    arch.load(EA_mov,_,_,_,_,_,_,_),
+    next(EA_mov,EA_call),
+    reg_call(EA_call,_).
+
+relative_address(EA+1,1,IndexTable,AddressTable,Dest,"first"):-
+    binary_isa("X64"),
+    base_address(ImageBase),
+    relative_address(EA,1,IndexTable,AddressTable,_,"first"),
+    data_byte(EA+1,Byte),
+    Dest = AddressTable + Byte*4,
+    data_word(Dest,4,Word),
+    possible_ea(ImageBase+as(Word,unsigned)),
+    !relative_address_start(EA+1,_,_,_,_).
+
+// TODO: We use relative_address as a convenience. The address in data is not a
+// true symbol-symbol, it is a complete 4-byte address in x86.
+relative_address(EA+1,1,IndexTable,AddressTable,Dest,"first"):-
+    binary_isa("X86"),
+    ImageBase = 0,
+    relative_address(EA,1,IndexTable,AddressTable,_,"first"),
+    data_byte(EA+1,Byte),
+    Dest = AddressTable + Byte*4,
+    data_word(Dest,4,Word),
+    possible_ea(ImageBase+as(Word,unsigned)),
+    !relative_address_start(EA+1,_,_,_,_).
+
+relative_jump_table_entry_candidate(EA,TableStart,1,Ref,Dest,4,0):-
+    // Byte offsets reference a preceding relative address table.
+    relative_address(EA,1,TableStart,Ref,Dest,"first"), Dest < TableStart,
+    relative_address_start(Ref,4,_,_,_),
+    // Addresses belong to the same segment.
+    loaded_section(Start,End,_),
+    Ref >= Start, Ref < End,
+    Dest >= Start, Dest < End.

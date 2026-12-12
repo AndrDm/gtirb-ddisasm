@@ -1,0 +1,303 @@
+//===- pe_binaries.dl ---------------------------------------*- datalog -*-===//
+//
+//  Copyright (C) 2019 GrammaTech, Inc.
+//
+//  This code is licensed under the GNU Affero General Public License
+//  as published by the Free Software Foundation, either version 3 of
+//  the License, or (at your option) any later version. See the
+//  LICENSE.txt file in the project root for license terms or visit
+//  https://www.gnu.org/licenses/agpl.txt.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+//  GNU Affero General Public License for more details.
+//
+//  This project is sponsored by the Office of Naval Research, One Liberty
+//  Center, 875 N. Randolph Street, Arlington, VA 22203 under contract #
+//  N68335-17-C-0700.  The content of the information does not necessarily
+//  reflect the position or policy of the Government and no official
+//  endorsement should be inferred.
+//
+//===----------------------------------------------------------------------===//
+
+#include "exceptions.dl"
+#include "relocations.dl"
+
+// This module defines predicates specific of PE binaries
+
+.decl pe_data_directory(Type:symbol,Address:address,Size:unsigned)
+.input pe_data_directory
+
+.decl pe_import_entry(Address:address,Ordinal:number,Function:symbol,Library:symbol)
+.input pe_import_entry
+
+.decl pe_export_entry(Address:address,Ordinal:number,Name:symbol)
+.input pe_export_entry
+
+.decl pe_debug_data(Type:symbol,Address:address,Size:unsigned)
+.input pe_debug_data
+
+.decl pe_load_config(Name:symbol,Value:unsigned)
+.input pe_load_config
+.output pe_load_config
+
+// PE32+ native unwind ranges decoded from IMAGE_RUNTIME_FUNCTION_ENTRY
+// records in the exception data directory.  The loader validates the table
+// bounds and converts its RVAs to VAs directly from the input binary bytes.
+.decl pe_runtime_function(Begin:address,End:address)
+.input pe_runtime_function
+
+// Complete PE32+ IMAGE_RUNTIME_FUNCTION_ENTRY records.  Entry is the address
+// of the 12-byte record; Begin, End, and Unwind are resolved VAs.
+.decl pe_runtime_function_entry(Entry:address,Begin:address,End:address,Unwind:address)
+.input pe_runtime_function_entry
+
+/**
+Table maps PE section attribute names to a bitflag.
+*/
+.decl pe_section_characteristics(Name:symbol,Mask:unsigned)
+
+pe_section_characteristics("IMAGE_SCN_TYPE_NO_PAD",0x00000008).
+pe_section_characteristics("IMAGE_SCN_CNT_CODE",0x00000020).
+pe_section_characteristics("IMAGE_SCN_CNT_INITIALIZED_DATA",0x00000040).
+pe_section_characteristics("IMAGE_SCN_CNT_UNINITIALIZED_DATA",0x00000080).
+pe_section_characteristics("IMAGE_SCN_LNK_OTHER",0x00000100).
+pe_section_characteristics("IMAGE_SCN_LNK_INFO",0x00000200).
+pe_section_characteristics("IMAGE_SCN_LNK_REMOVE",0x00000800).
+pe_section_characteristics("IMAGE_SCN_LNK_COMDAT",0x00001000).
+pe_section_characteristics("IMAGE_SCN_GPREL",0x00008000).
+pe_section_characteristics("IMAGE_SCN_MEM_PURGEABLE",0x00020000).
+pe_section_characteristics("IMAGE_SCN_MEM_16BIT",0x00020000).
+pe_section_characteristics("IMAGE_SCN_MEM_LOCKED",0x00040000).
+pe_section_characteristics("IMAGE_SCN_MEM_PRELOAD",0x00080000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_1BYTES",0x00100000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_2BYTES",0x00200000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_4BYTES",0x00300000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_8BYTES",0x00400000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_16BYTES",0x00500000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_32BYTES",0x00600000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_64BYTES",0x00700000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_128BYTES",0x00800000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_256BYTES",0x00900000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_512BYTES",0x00A00000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_1024BYTES",0x00B00000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_2048BYTES",0x00C00000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_4096BYTES",0x00D00000).
+pe_section_characteristics("IMAGE_SCN_ALIGN_8192BYTES",0x00E00000).
+pe_section_characteristics("IMAGE_SCN_LNK_NRELOC_OVFL",0x01000000).
+pe_section_characteristics("IMAGE_SCN_MEM_DISCARDABLE",0x02000000).
+pe_section_characteristics("IMAGE_SCN_MEM_NOT_CACHED",0x04000000).
+pe_section_characteristics("IMAGE_SCN_MEM_NOT_PAGED",0x08000000).
+pe_section_characteristics("IMAGE_SCN_MEM_SHARED",0x10000000).
+pe_section_characteristics("IMAGE_SCN_MEM_EXECUTE",0x20000000).
+pe_section_characteristics("IMAGE_SCN_MEM_READ",0x40000000).
+pe_section_characteristics("IMAGE_SCN_MEM_WRITE",0x80000000).
+
+data_section(Section):-
+    binary_format("PE"),
+    section_property(Section,"Loaded"),
+    section_property(Section,"Initialized"),
+    !section_property(Section,"Executable").
+
+// Initialized PE data sections contain bytes and must participate in
+// buildDataBlocks.  Without this producer, data_object_boundary facts for
+// .data/.rdata never reach the GTIRB builder (ELF has the equivalent rule in
+// elf_binaries.dl).
+non_zero_data_section(Section):-
+    binary_format("PE"),
+    data_section(Section),
+    section_property(Section,"Initialized").
+
+bss_section(Section),
+data_section(Section):-
+    binary_format("PE"),
+    section_property(Section,"Loaded"),
+    !section_property(Section,"Initialized"),
+    !section_property(Section,"Executable").
+
+data_region(Begin,Size):-
+    pe_data_directory(_,Begin,Size), Size > 0;
+    pe_debug_data(_,Begin,Size), Size > 0.
+
+// Implicit page for KUSER_SHARED_DATA
+data_segment(0x7FFE0000,0x7FFE1000):-
+    binary_format("PE").
+
+// Implicit data region for the PE header and optional header.
+data_segment(ImageBase,ImageBase+1024):-
+    binary_format("PE"),
+    base_address(ImageBase).
+
+// Entries of external libraries
+symbol(0,0,"NONE","EXTERN","DEFAULT",0,"none",0,Function):-
+    pe_import_entry(_,_,Function,_).
+
+symbol(EA,0,"NOTYPE","GLOBAL","DEFAULT",0,"export",as(Ordinal,unsigned),Function):-
+    pe_export_entry(EA,Ordinal,Function).
+
+is_padding(EA+1):-
+    binary_format("PE"),
+    instruction_get_operation(EA,"INT3"),
+    instruction_get_operation(EA+1,"INT3"),
+    instruction_get_operation(EA+2,"INT3").
+
+/**
+Non-destructive multi-byte NOPs used by the MSVC compiler. (See `listing.inc'.)
+*/
+.decl npad(EA:address,Size:unsigned)
+
+// mov edi, edi
+npad(EA,2):-
+    instruction(EA,2,_,"MOV",Op,Op,_,_,_,_),
+    op_regdirect(Op,"EDI").
+
+// lea ecx, [ecx+00]
+// DB 8DH, 49H, 00H
+npad(EA,3):-
+    instruction(EA,3,_,"LEA",_,_,_,_,_,_),
+    data_uword(EA,4,Bytes),
+    Bytes band 0x00FFFFFF = 0x498D.
+
+// lea esp, [esp+00]
+// DB 8DH, 64H, 24H, 00H
+npad(EA,4):-
+    instruction(EA,4,_,"LEA",_,_,_,_,_,_),
+    data_uword(EA,4,0x0024648D).
+
+// lea ebx, [ebx+00000000]
+// DB 8DH, 9BH, 00H, 00H, 00H, 00H
+npad(EA,6):-
+    instruction(EA,6,_,"LEA",_,_,_,_,_,_),
+    data_uword(EA,8,Bytes),
+    Bytes band 0x0000FFFFFFFFFFFF = 0x9B8D.
+
+// lea esp, [esp+00000000]
+// DB 8DH, 0A4H, 24H, 00H, 00H, 00H, 00H
+npad(EA,7):-
+    instruction(EA,7,_,"LEA",_,_,_,_,_,_),
+    data_uword(EA,8,Bytes),
+    Bytes band 0x00FFFFFFFFFFFFFF = 0x24A48D.
+
+// jmp .+N; .npad N
+// DB 0E8H, 0?H, ...
+npad(EA,Size):-
+    unconditional_jump(EA),
+    direct_jump(EA,Dest),
+    Size = Dest - EA,
+    Size <= 15,
+    npad(EA+2,_).
+
+is_padding(EA):-
+    binary_format("PE"),
+    npad(EA,_),
+    !may_fallthrough(_,EA).
+
+is_padding(EA):-
+    is_padding(Prev),
+    next(Prev,EA),
+    npad(EA,_).
+
+/**
+Identify series of jump trampolines prepended to the .text section
+of PE binaries built with "incremental linking".
+*/
+.decl incremental_linking_candidate(First:address,Last:address)
+
+incremental_linking_candidate(EA+Count,EA+Count):-
+    binary_format("PE"),
+    code_section(Section),
+    loaded_section(EA,End,Section),
+    repeated_byte(EA,0xCC,Count),
+    Jmp = EA + Count,
+    unconditional_jump(Jmp),
+    direct_jump(Jmp,_),
+    next(Jmp,JmpEnd),
+    JmpEnd <= End.
+
+incremental_linking_candidate(First,Next):-
+    incremental_linking_candidate(First,Last),
+    next(Last,Next),
+    unconditional_jump(Next),
+    direct_jump(Next,_).
+
+/**
+Select the 'First' address and 'Last' address of candidate jump trampolines,
+where the number of consecutives jumps exceeds a threshold indicative of
+incremental linking.
+*/
+.decl incremental_linking(First:address,Last:address)
+
+incremental_linking(First,Last):-
+    incremental_linking_candidate(First,Last),
+    next(Last,Next),
+    !incremental_linking_candidate(First,Next),
+    Count = count : { incremental_linking_candidate(First,_) }, Count > 5.
+
+
+/**
+Locate data directory and debug data merged with the text section. Note that
+this is used to splice merged .rdata and .text sections.
+*/
+.decl merged_data_region(Start:address,End:address)
+
+merged_data_region(DataStart,DataStart+DataSize):-
+    binary_format("PE"),
+    !loaded_section(_,_,".rdata"),
+    (
+        pe_data_directory(_,DataStart,DataSize), DataSize > 0;
+        pe_debug_data(_,DataStart,DataSize), DataSize > 0
+    ),
+    loaded_section(SectionStart,SectionEnd,".text"),
+    DataStart > SectionStart,
+    // Do not consider data directories at the end of the code section.
+    DataStart + DataSize < SectionEnd.
+
+// Infer prepended .rdata boundaries.
+data_region(Start,Size):-
+    binary_format("PE"),
+    Last = max End : { merged_data_region(_,End) },
+    (
+        // Merged .rdata begins after incremental linking trampolines.
+        incremental_linking(_,EA),
+        next(EA,Start)
+        ;
+        // Code entry follows PE data directories or debug info.
+        !incremental_linking(_,_),
+        entry_point(Entry),
+        Last <= Entry,
+        loaded_section(Start,_,".text")
+    ),
+    Size = Last - Start.
+
+/**
+Jump table start pattern where the TableStart is moved through padding.
+*/
+.decl padded_rel_addr_start(EA:address,OpIndex:operand_index,TableStart:address,Offset:number,Dest1:address,Dest2:address) inline
+
+// jmp dword ptr [REG*4 + TableStart - Mult]
+padded_rel_addr_start(EA,OpIndex,TableStart,Offset,Dest1,Dest2):-
+    indirect_jump(EA),
+    instruction_get_op(EA,OpIndex,Op),
+    // Table starts at Offset+Mult.
+    op_indirect(Op,"NONE","NONE",_,Mult,Offset,_),
+    Size = as(Mult,unsigned),
+    // If the first entry seems dummy, move TableStart forward by Mult.
+    // E.g., windirstat
+    // 437c71:   jmp DWORD PTR [EAX*4+4422780]
+    // 437c78:   ...
+    // 437c7f: BYTE 090H
+    // 437c80: DWORD $L_437c8c
+    // 437c84: DWORD $L_437cb0
+    // 437c88: DWORD $L_437cd8
+    !address_in_data(as(Offset,address),_),
+    TableStart = as(Offset+Mult,address),
+    // Table entry is the complete Dest address.
+    data_word(TableStart,Size,TableEntry),
+    Dest1 = as(TableEntry,address),
+    arch.pointer_size(Pt_size), Pt_size = Size,
+    // Check on the second entry as well.
+    // This is based on the assumption that a jump-table consists of
+    // multiple entries.
+    data_word(TableStart+Size,Size,TableEntry2),
+    Dest2 = as(TableEntry2,address).

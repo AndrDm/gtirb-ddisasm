@@ -1,0 +1,188 @@
+platform: Linux
+
+default: &default
+  path: examples
+  binary: ex
+
+  # Compilation configuration.
+  build: &default-build
+    c: ["aarch64-linux-gnu-gcc"]
+    cpp: ["aarch64-linux-gnu-g++"]
+    optimizations: ["-O0", "-O1", "-O2", "-O3", "-Os"]
+    flags: []
+
+  # Reassembly configuration.
+  reassemble:
+    compiler: "aarch64-linux-gnu-gcc"
+
+  # Test configuration.
+  test: &default-test
+    wrapper: "qemu-aarch64 -L /usr/aarch64-linux-gnu"
+    strip_exe: "aarch64-linux-gnu-strip"
+    strip: false
+    skip: false
+    cfg_checks:
+      - unreachable
+      - unresolved_branch
+      - cfg_empty
+      - main_is_code
+      - decode_mode_matches_arch
+      - outgoing_edges
+      - dangling_auxdata
+
+assembly: &assembly
+  <<: *default
+  path: examples/arm64_asm_examples
+  build:
+    <<: *default-build
+    optimizations: [""]
+
+default-cpp: &default-cpp
+  <<: *default
+
+  test:
+    <<: *default-test
+    cfg_checks: []
+
+tests:
+  - name: hello
+    binary: hello
+    <<: *default
+    path: examples/arm64
+
+  - name: password
+    binary: password
+    <<: *default
+    path: examples/arm64
+
+  - name: ex1
+    <<: *default
+
+  - name: ex_2modulesPIC
+    <<: *default
+
+  - name: ex_confusing_data
+    <<: *default
+
+  - name: ex_copy_relo
+    <<: *default
+
+  - name: ex_exceptions1
+    <<: *default-cpp
+
+  - name: ex_exceptions2
+    <<: *default-cpp
+
+  - name: ex_exceptions3
+    <<: *default-cpp
+
+  - name: ex_false_pointer_array
+    <<: *default
+
+  - name: ex_float
+    <<: *default
+
+  - name: ex_fprintf
+    <<: *default
+
+  - name: ex_getoptlong
+    <<: *default
+
+  - name: ex_init_array
+    <<: *default
+    build:
+      <<: *default-build
+      # Testing one version is enough.
+      optimizations: ["-O0"]
+    test:
+      <<: *default-test
+      # Don't check CFG on C++ binaries
+      cfg_checks: []
+
+  - name: ex_memberPointer
+    <<: *default
+
+    test:
+      <<: *default-test
+      # Don't check CFG on C++ binaries
+      cfg_checks: []
+
+  - name: ex_noreturn
+    <<: *default
+    test:
+      <<: *default-test
+      # noreturn may result in unreachable code.
+      cfg_checks: []
+
+  - name: ex_pointerReattribution
+    <<: *default
+
+  - name: ex_pointerReattribution2
+    <<: *default
+
+  - name: ex_pointerReattribution3
+    <<: *default
+
+  - name: ex_stat
+    <<: *default
+
+  - name: ex_struct
+    <<: *default
+
+  - name: ex_switch
+    <<: *default
+
+  - name: ex_uninitialized_data
+    <<: *default
+
+  - name: ex_virtualDispatch
+    <<: *default
+
+    test:
+      <<: *default-test
+      # Don't check CFG on C++ binaries
+      cfg_checks: []
+
+  - name: ex_cond_branch
+    <<: *assembly
+
+  - name: ex_registers
+    <<: *assembly
+
+  - name: ex_op_types
+    <<: *assembly
+    test:
+      # To include some of the operand types, we have to use instructions that
+      # we can't actually execute in userspace.
+      # Just make sure it disassembles and re-assembles without errors
+      <<: *default-test
+      skip: true
+
+  - name: ex_switch1
+    <<: *assembly
+
+  - name: ex_switch2
+    <<: *assembly
+
+  - name: ex_switch3
+    <<: *assembly
+
+  - name: ex_stack_split_load
+    <<: *assembly
+
+  - name: ex_adr_not_split_load
+    <<: *assembly
+
+  - name: ex_post_index_no_lo12
+    <<: *assembly
+
+  - name: ex_movz_movk
+    <<: *assembly
+
+  # ex1, stripped, dynamic
+  - name: ex1
+    <<: *default
+    test:
+      <<: *default-test
+      strip: true
+      cfg_checks: [] # TODO: re-enable when #363 is fixed.

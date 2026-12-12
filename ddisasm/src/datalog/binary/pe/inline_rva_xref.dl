@@ -1,0 +1,10 @@
+// The encoded displacement identifies a candidate base, but a READ xref to an
+// arbitrary indexed element does not establish the table's logical beginning
+// or the reachable index domain.  Accept only an independently reported DATA
+// xref to the exact encoded base.  Broader READ-element recovery must first
+// prove index lower/upper bounds and source ownership from native control flow;
+// otherwise it absorbs adjacent compiler-emitted DWORDs and repartitions code.
+pe_x64_inline_rva_switch_xref(ImageBaseDef,Mov,Table,LoadedReg,BaseReg):-
+    pe_x64_inline_rva_switch_load(ImageBaseDef,Mov,Table,LoadedReg,BaseReg),
+    analyzer_data_xref(Mov,Table),
+    pe_x64_inline_rva_switch_target(Table,_).

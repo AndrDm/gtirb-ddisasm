@@ -1,0 +1,68 @@
+//===- DataLoader.h ---------------------------------------------*- C++ -*-===//
+//
+//  Copyright (C) 2020 GrammaTech, Inc.
+//
+//  This code is licensed under the GNU Affero General Public License
+//  as published by the Free Software Foundation, either version 3 of
+//  the License, or (at your option) any later version. See the
+//  LICENSE.txt file in the project root for license terms or visit
+//  https://www.gnu.org/licenses/agpl.txt.
+//
+//  This program is distributed in the hope that it will be useful,
+//  but WITHOUT ANY WARRANTY; without even the implied warranty of
+//  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+//  GNU Affero General Public License for more details.
+//
+//  This project is sponsored by the Office of Naval Research, One Liberty
+//  Center, 875 N. Randolph Street, Arlington, VA 22203 under contract #
+//  N68335-17-C-0700.  The content of the information does not necessarily
+//  reflect the position or policy of the Government and no official
+//  endorsement should be inferred.
+//
+//===----------------------------------------------------------------------===//
+#ifndef SRC_GTIRB_DECODER_CORE_DATALOADER_H_
+#define SRC_GTIRB_DECODER_CORE_DATALOADER_H_
+
+#include <gtirb/gtirb.hpp>
+#include <vector>
+
+#include "../Relations.h"
+
+struct DataFacts
+{
+    gtirb::Addr Min, Max;
+    std::vector<relations::Data<gtirb::Addr>> Addresses;
+    std::vector<relations::Data<gtirb::Addr>> Ascii;
+    std::vector<relations::RepeatedByte> RepeatedByte;
+};
+
+// Load data sections.
+class DataLoader
+{
+public:
+    enum class Pointer
+    {
+        DWORD = 4,
+        QWORD = 8
+    };
+    enum class Endian
+    {
+        LITTLE,
+        BIG
+    };
+
+    explicit DataLoader(Pointer N, Endian E = Endian::LITTLE) : PointerSize{N}, Endianness{E} {};
+    virtual ~DataLoader(){};
+
+    virtual void operator()(const gtirb::Module& Module, souffle::SouffleProgram& Program);
+
+protected:
+    virtual void load(const gtirb::Module& Module, DataFacts& Facts);
+    virtual void load(const gtirb::ByteInterval& Bytes, DataFacts& Facts);
+
+private:
+    Pointer PointerSize;
+    Endian Endianness;
+};
+
+#endif // SRC_GTIRB_DECODER_CORE_DATALOADER_H_
