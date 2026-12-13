@@ -70,11 +70,16 @@ Reads `example.gtirb` and writes assembly source `example.s`. For PE files the d
 
 ### 3. Reassemble: MASM -> executable
 
-The raw `example.s` does not assemble as it is: `ml64` rejects jump tables (`DWORD label_in_code - label_in_table` across segments), and the `INCLUDELIB api-ms-win-*.lib` lines name libraries that are not in the SDK. `disasm.cmd` fixes both:
+The raw `example.s` does not assemble as it is. `disasm.cmd` prepares it (`fix_masm.ps1`) and builds the missing import libraries (`mkimplibs.ps1`):
 
-1. `example.s` is copied to `example_masm.s`; the `CONST` segment is merged into `_TEXT`, and the `api-ms-win-*` / `VCRUNTIME140` `INCLUDELIB` lines are removed
+1. `fix_masm.ps1 example.s example_masm.s 400000` writes `example_masm.s`:
+   - the `CONST` segment is merged into `_TEXT` (`ml64` rejects `DWORD label_in_code - label_in_table` across segments)
+   - the `api-ms-win-*` / `VCRUNTIME140` `INCLUDELIB` lines are removed (no such libraries in the SDK)
+   - only one class name per segment (`'CODE' 'DATA'` -> `'CODE'`, otherwise error A2015)
+   - for images based below 4 GB (e.g. EuroAssembler-built exes at 0x400000), 64-bit operands with an address (`cmp r64,OFFSET sym`, `push OFFSET sym`: A2084/A2070) become raw bytes + `DD IMAGEREL sym + base`, and `mov QWORD PTR [m],OFFSET sym` becomes two DWORD moves. The file then ends with `; FIXBASE` and is linked with `/BASE:0x400000 /FIXED`.
 2. `ml64 /c example_masm.s` -> `example_masm.obj`
-3. `link /ENTRY:__EntryPoint /SUBSYSTEM:CONSOLE example_masm.obj kernel32.lib ntdll.lib synchronization.lib ucrt.lib vcruntime.lib` -> `example_rebuilt.exe`
+3. `mkimplibs.ps1 example.exe` reads the import table of the original and writes one `imp_<dll>.def` per imported DLL; `lib /def` turns them into import libraries (the SDK has none for `msvcrt.dll`, `api-ms-win-*.dll` ...). They are linked before the standard libraries. It also detects the subsystem (CONSOLE or WINDOWS).
+4. `link /ENTRY:__EntryPoint /SUBSYSTEM:<detected> example_masm.obj imp_*.lib kernel32.lib ntdll.lib synchronization.lib ucrt.lib vcruntime.lib` -> `example_rebuilt.exe`
 
 ### 3b. Reassemble with EuroAssembler: `bin\release\disasm_euro.cmd`
 
@@ -94,9 +99,11 @@ The log is `disasm_euro.log`. The `.asm` is produced by translating the MASM lis
 - The TLS directory (thread-local data, `_tls_index`, callbacks) is regenerated as a `[.tls]` segment. Rust programs crash without it.
 - The `_FPTABLE` segment gets its own section `.fptable` (the UCRT changes its page protection).
 - Instructions EuroAssembler mis-assembles are emitted as bytes (`MOVZX r,DIL/SIL/BPL/SPL`, the `LOCK` prefix as `DB 0F0h`); `CVTSI2SS/SD xmm,[mem]` gets an explicit `DATA=`.
-- Not reproduced: `.rsrc` resources (icon, manifest), the load-config directory.
+- Resources (`.rsrc`: icons, bitmaps, version info) are rebuilt from the `peResources` data as a `[.rsrc] SEGMENT PURPOSE=RESOURCE`; the manifest and the load-config directory are not reproduced.
+- Other segments that hold code (e.g. the `fothk` thunks of MSVC images) are merged into `.text`, otherwise they would not be executable.
+- `mov r64,__imp_X` loads the content of the import slot (needed for CRT data imports such as `_fmode`, `_commode`, `_wcmdln`); `OFFSET __ImageBase` used as a flag constant is written as the literal image base.
 
-Verified: Rust "Hello, world!", the minimal EuroAssembler hello, EuroCalc and a Rust Mandelbrot GUI program rebuild, start and behave like the originals. Larger programs may still need fixes; send the `euroasm` log when something fails.
+Verified: Rust "Hello, world!", the minimal EuroAssembler hello, EuroCalc, a Rust Mandelbrot GUI program, a Win32 GUI calculator and a small msvcrt-based launcher rebuild, start and behave like the originals. Larger programs may still need fixes; send the `euroasm` log when something fails.
 
 ### The whole MASM round trip: `bin\release\disasm.cmd`
 
@@ -113,7 +120,7 @@ Output: `example.gtirb`, `example.s`, `example_masm.s`, `example_masm.obj`, `exa
 
 Adapting it:
 - other input file: replace `example` in the script (or copy and rename it)
-- GUI program: set `SUBSYSTEM=WINDOWS` at the top of the rebuild section
+- GUI/console: the subsystem is taken from the original exe automatically
 - edit the generated `example.s` (patch code, change strings) between steps 2 and 3 to get a modified exe
 
 Verified with a Rust "Hello, world!" console exe: the rebuilt exe prints the same text and returns exit code 0. Larger programs may need further fixes (e.g. in the pprinter's MASM output); check `disasm_run.log`.
