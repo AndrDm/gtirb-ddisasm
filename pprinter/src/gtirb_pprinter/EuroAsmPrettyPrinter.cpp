@@ -77,6 +77,18 @@ std::ostream& EuroAsmPrettyPrinter::print(std::ostream& out) {
 
   readTlsDirectory(Opt.Tls);
 
+  for (const auto& [Header, Offset, Size] : aux_data::getPEResources(module)) {
+    const auto* BI = gtirb::dyn_cast_or_null<gtirb::ByteInterval>(
+        gtirb::Node::getByUUID(context, Offset.ElementId));
+    if (!BI || Offset.Displacement + Size > BI->getInitializedSize())
+      continue;
+    EuroAsmResource R;
+    R.Header = Header;
+    const uint8_t* D = BI->rawBytes<const uint8_t>() + Offset.Displacement;
+    R.Data.assign(D, D + Size);
+    Opt.Resources.push_back(std::move(R));
+  }
+
   out << translateMasmToEuroAsm(Masm.str(), Opt);
   return out;
 }

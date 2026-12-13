@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace gtirb_pprint {
 
@@ -22,6 +23,12 @@ struct EuroAsmTlsInfo {
   uint64_t AddressOfCallbacks = 0;
   uint32_t SizeOfZeroFill = 0;
   uint32_t Characteristics = 0;
+};
+
+/// One PE resource: .res-style header (sizes, type, name, language) and data.
+struct EuroAsmResource {
+  std::vector<uint8_t> Header;
+  std::vector<uint8_t> Data;
 };
 
 struct EuroAsmOptions {
@@ -41,6 +48,8 @@ struct EuroAsmOptions {
   /// TLS directory of the original image. EuroAssembler cannot copy it, so
   /// it is regenerated as a segment with PURPOSE=TLS.
   EuroAsmTlsInfo Tls;
+  /// Resources (icons, bitmaps, version info ...) of the original image.
+  std::vector<EuroAsmResource> Resources;
 };
 
 /// Translate a complete MASM listing into EuroAssembler source.

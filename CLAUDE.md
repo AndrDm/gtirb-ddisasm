@@ -120,3 +120,9 @@ In batch files avoid `%ProgramFiles(x86)%` inside `for /f (...)`: the `)` breaks
 - `IMAGEREL x` inside operands becomes `RVA#x`; header has `FMA=ENABLED, AMD=ENABLED`.
 - Not reproduced: `.rsrc`, load config directory, unwind-info prolog sizes when EuroAssembler picks shorter encodings.
 - Debug helper: `bin\release\ea\dbgx.ps1 <exe>` (PowerShell mini debugger: prints exception, registers, return addresses).
+
+### EuroAsm translator: later findings (2026-12-13)
+- `OFFSET __ImageBase` used as a 32-bit immediate (flag masks such as `or DWORD PTR [x],OFFSET __ImageBase`, ddisasm mistakes the constant 400000h for the image base) is now emitted as the literal image base. The former `__TextStart:-1000h` was evaluated as -1000h (0FFFFF000h) in 32-bit immediates and broke the calculator example (`syntax error`).
+- `.rsrc` is rebuilt from the `peResources` aux data (`[.rsrc] SEGMENT PURPOSE=RESOURCE`, data entries use `DD RVA#rsrc_dN`).
+- MASM/ml64: `bin\release\fix_masm.ps1` (called by disasm.cmd) fixes A2015 (single segment class) and A2084/A2070 (64-bit `OFFSET` immediates -> raw bytes + `DD IMAGEREL sym + base`, link with /BASE /FIXED). Hex constants need a leading 0 in MASM.
+- Quick check for relocation problems: `objdump -d` both exes and compare instruction by instruction; differences other than a constant +1000h shift of data addresses are bugs.

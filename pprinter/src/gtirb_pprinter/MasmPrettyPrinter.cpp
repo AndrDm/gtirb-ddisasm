@@ -686,9 +686,10 @@ void MasmPrettyPrinter::printSectionProperties(std::ostream& os,
         os << " ALIAS('" << EscapedAlias << "')";
       }
 
+      // ml64 accepts only one class name per segment (A2015 otherwise).
       if (Flags & IMAGE_SCN_CNT_CODE)
         os << " 'CODE'";
-      if (Flags & IMAGE_SCN_CNT_INITIALIZED_DATA)
+      else if (Flags & IMAGE_SCN_CNT_INITIALIZED_DATA)
         os << " 'DATA'";
     }
     return;
@@ -713,7 +714,7 @@ void MasmPrettyPrinter::printSectionProperties(std::ostream& os,
       os << " DISCARD";
     if (Flags & IMAGE_SCN_CNT_CODE)
       os << " 'CODE'";
-    if (Flags & IMAGE_SCN_CNT_INITIALIZED_DATA)
+    else if (Flags & IMAGE_SCN_CNT_INITIALIZED_DATA)
       os << " 'DATA'";
   }
 

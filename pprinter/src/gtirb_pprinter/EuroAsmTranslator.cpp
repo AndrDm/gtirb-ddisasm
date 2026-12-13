@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <set>
 #include <sstream>
 #include <vector>
@@ -248,6 +249,233 @@ public:
     Out << "          DD 0" << B << "\n";
   }
 
+
+  /// Rebuild the PE resource directory (.rsrc) from the .res-style headers
+  /// kept in the "peResources" aux data: type/name/language tree + data.
+  void emitResources() {
+    struct Key {
+      bool Named = false;
+      std::u16string Name;
+      uint32_t Id = 0;
+      bool operator<(const Key& O) const {
+        if (Named != O.Named)
+          return Named; // named entries first
+        return Named ? Name < O.Name : Id < O.Id;
+      }
+    };
+    struct Item {
+      Key Type, Name;
+      uint16_t Lang = 0;
+      size_t Idx = 0;
+    };
+    auto rd16 = [](const std::vector<uint8_t>& B, size_t O) {
+      return static_cast<uint32_t>(B[O] | (B[O + 1] << 8));
+    };
+    auto rd32 = [&](const std::vector<uint8_t>& B, size_t O) {
+      return rd16(B, O) | (rd16(B, O + 2) << 16);
+    };
+    std::vector<Item> Items;
+    for (size_t I = 0; I < Opt.Resources.size(); ++I) {
+      const auto& H = Opt.Resources[I].Header;
+      if (H.size() < 32)
+        continue;
+      size_t Pos = 8;
+      Key K[2];
+      bool Ok = true;
+      for (int J = 0; J < 2 && Ok; ++J) {
+        if (Pos + 2 > H.size()) {
+          Ok = false;
+          break;
+        }
+        if (rd16(H, Pos) == 0xFFFF) {
+          if (Pos + 4 > H.size()) {
+            Ok = false;
+            break;
+          }
+          K[J].Id = rd16(H, Pos + 2);
+          Pos += 4;
+        } else {
+          K[J].Named = true;
+          while (Pos + 2 <= H.size() && rd16(H, Pos) != 0) {
+            K[J].Name.push_back(static_cast<char16_t>(rd16(H, Pos)));
+            Pos += 2;
+          }
+          Pos += 2;
+        }
+      }
+      Pos = (Pos + 3) & ~size_t(3);
+      if (!Ok || Pos + 16 > H.size())
+        continue;
+      Item It;
+      It.Type = K[0];
+      It.Name = K[1];
+      It.Lang = static_cast<uint16_t>(rd16(H, Pos + 6));
+      It.Idx = I;
+      Items.push_back(It);
+    }
+    if (Items.empty())
+      return;
+    (void)rd32;
+
+    std::map<Key, std::map<Key, std::map<uint16_t, size_t>>> Tree;
+    for (const auto& It : Items)
+      Tree[It.Type][It.Name][It.Lang] = It.Idx;
+
+    std::vector<uint8_t> Buf;
+    std::vector<std::pair<size_t, size_t>> Fix;     // buf offset -> resource
+    std::vector<std::pair<size_t, size_t>> BlobPos; // buf offset -> resource
+    auto put16 = [&](uint32_t V) {
+      Buf.push_back(V & 255);
+      Buf.push_back((V >> 8) & 255);
+    };
+    auto put32 = [&](uint32_t V) {
+      put16(V & 0xFFFF);
+      put16(V >> 16);
+    };
+    auto setv = [&](size_t O, uint32_t V) {
+      for (int B = 0; B < 4; ++B)
+        Buf[O + B] = (V >> (8 * B)) & 255;
+    };
+    // Pending name strings: (entry offset, name)
+    std::vector<std::pair<size_t, std::u16string>> Names;
+    auto dirHeader = [&](size_t Named, size_t Ids) {
+      put32(0);
+      put32(0);
+      put16(0);
+      put16(0);
+      put16(static_cast<uint32_t>(Named));
+      put16(static_cast<uint32_t>(Ids));
+    };
+    auto countNamed = [](const auto& M) {
+      size_t N = 0;
+      for (const auto& E : M)
+        if (E.first.Named)
+          ++N;
+      return N;
+    };
+    // Directory tables are written breadth-first; offsets patched later.
+    struct Pending {
+      size_t EntryOff;
+      int Level;
+      const void* Map;
+    };
+    std::vector<Pending> Queue;
+    // Level 1
+    dirHeader(countNamed(Tree), Tree.size() - countNamed(Tree));
+    std::vector<size_t> L1Entries;
+    for (const auto& [K1, M2] : Tree) {
+      size_t E = Buf.size();
+      put32(0);
+      put32(0);
+      if (K1.Named)
+        Names.push_back({E, K1.Name});
+      else
+        setv(E, K1.Id);
+      Queue.push_back({E, 2, &M2});
+    }
+    size_t Head = 0;
+    while (Head < Queue.size()) {
+      Pending P = Queue[Head++];
+      size_t Dir = Buf.size();
+      setv(P.EntryOff + 4, 0x80000000u | static_cast<uint32_t>(Dir));
+      if (P.Level == 2) {
+        const auto& M =
+            *static_cast<const std::map<Key, std::map<uint16_t, size_t>>*>(
+                P.Map);
+        dirHeader(countNamed(M), M.size() - countNamed(M));
+        for (const auto& [K2, M3] : M) {
+          size_t E = Buf.size();
+          put32(0);
+          put32(0);
+          if (K2.Named)
+            Names.push_back({E, K2.Name});
+          else
+            setv(E, K2.Id);
+          Queue.push_back({E, 3, &M3});
+        }
+      } else {
+        const auto& M = *static_cast<const std::map<uint16_t, size_t>*>(P.Map);
+        dirHeader(0, M.size());
+        for (const auto& [Lang, Idx] : M) {
+          size_t E = Buf.size();
+          put32(Lang);
+          put32(0); // patched below: offset of IMAGE_RESOURCE_DATA_ENTRY
+          Fix.push_back({E + 4, Idx});
+        }
+      }
+    }
+    // Data entries (16 bytes each).
+    std::vector<size_t> DataEntryOff;
+    for (auto& F : Fix) {
+      size_t E = Buf.size();
+      setv(F.first, static_cast<uint32_t>(E));
+      DataEntryOff.push_back(E);
+      put32(0); // RVA of data, emitted as RVA# fixup
+      put32(static_cast<uint32_t>(Opt.Resources[F.second].Data.size()));
+      put32(0); // code page
+      put32(0);
+    }
+    // Name strings.
+    for (auto& [E, Name] : Names) {
+      setv(E, 0x80000000u | static_cast<uint32_t>(Buf.size()));
+      put16(static_cast<uint32_t>(Name.size()));
+      for (char16_t C : Name)
+        put16(C);
+    }
+    while (Buf.size() % 4)
+      Buf.push_back(0);
+    size_t TableEnd = Buf.size();
+    // Data blobs.
+    for (size_t I = 0; I < Fix.size(); ++I) {
+      BlobPos.push_back({Buf.size(), Fix[I].second});
+      const auto& D = Opt.Resources[Fix[I].second].Data;
+      Buf.insert(Buf.end(), D.begin(), D.end());
+      while (Buf.size() % 4)
+        Buf.push_back(0);
+    }
+    (void)TableEnd;
+
+    // Events sorted by offset: RVA fixups and blob labels.
+    std::map<size_t, std::string> Ev;
+    for (size_t I = 0; I < DataEntryOff.size(); ++I)
+      Ev[DataEntryOff[I]] = "          DD RVA#rsrc_d" + std::to_string(I) + "\n";
+    std::map<size_t, std::string> Lab;
+    for (size_t I = 0; I < BlobPos.size(); ++I)
+      Lab[BlobPos[I].first] = "rsrc_d" + std::to_string(I) + ":\n";
+
+    Out << "[.rsrc] SEGMENT PURPOSE=RESOURCE\n";
+    size_t Pos = 0;
+    auto bytes = [&](size_t From, size_t To) {
+      while (From < To) {
+        size_t N = std::min<size_t>(16, To - From);
+        Out << "          DB ";
+        for (size_t I = 0; I < N; ++I) {
+          char B[8];
+          std::snprintf(B, sizeof B, "%u", Buf[From + I]);
+          Out << (I ? "," : "") << B;
+        }
+        Out << "\n";
+        From += N;
+      }
+    };
+    std::set<size_t> Stops;
+    for (auto& E : Ev)
+      Stops.insert(E.first);
+    for (auto& E : Lab)
+      Stops.insert(E.first);
+    for (size_t Stop : Stops) {
+      bytes(Pos, Stop);
+      Pos = Stop;
+      if (Lab.count(Stop))
+        Out << Lab[Stop];
+      if (Ev.count(Stop)) {
+        Out << Ev[Stop];
+        Pos = Stop + 4; // the DWORD placeholder is replaced by DD RVA#
+      }
+    }
+    bytes(Pos, Buf.size());
+  }
+
   std::string run(const std::string& Masm) {
     std::vector<std::string> Lines;
     {
@@ -296,6 +524,7 @@ public:
       line(L);
     flushBytes();
     emitTlsDirectory();
+    emitResources();
     Out << "          ENDPROGRAM " << Opt.ProgramName << "\n";
     return Out.str();
   }
@@ -425,7 +654,13 @@ private:
       // address of a label as immediate: "sym" or "sym+n" -> "sym:" / "sym:+n"
       std::string R = trim(S.substr(7));
       if (startsWith(R, "__ImageBase")) {
-        R = "__TextStart:-1000h" + R.substr(11);
+        // The image is linked at a fixed base, so use the literal value:
+        // `__TextStart:-1000h` is evaluated as -1000h inside 32-bit
+        // immediates (e.g. flag masks like `or DWORD PTR [x],OFFSET __ImageBase`).
+        char IB[40];
+        std::snprintf(IB, sizeof IB, "0%llXh",
+                      static_cast<unsigned long long>(Opt.ImageBase));
+        R = IB + R.substr(11);
         S = R;
         R.clear();
       }
