@@ -18,6 +18,7 @@
 #include "AttPrettyPrinter.hpp"
 #include "AuxDataSchema.hpp"
 #include "IntelPrettyPrinter.hpp"
+#include "EuroAsmPrettyPrinter.hpp"
 #include "MasmPrettyPrinter.hpp"
 #include "Mips32PrettyPrinter.hpp"
 #include "PrettyPrinter.hpp"
@@ -99,9 +100,11 @@ void registerPrettyPrinters() {
 
   registerPrinter({"pe", "raw"}, {"x86", "x64"}, {"masm"},
                   std::make_shared<MasmPrettyPrinterFactory>());
+  registerPrinter({"pe", "raw"}, {"x86", "x64"}, {"euroasm"},
+                  std::make_shared<EuroAsmPrettyPrinterFactory>());
   registerPrinter({"pe", "raw"}, {"x86", "x64"}, {"uasm"},
                   std::make_shared<UasmPrettyPrinterFactory>());
   setDefaultSyntax({"pe", "raw"}, {"x86", "x64"}, {"assembler", "ui", "debug"},
-                   "masm");
+                   "euroasm");
 }
 } // namespace gtirb_pprint

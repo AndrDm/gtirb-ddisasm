@@ -22,6 +22,7 @@ set(${PROJECT_NAME}_H
     ${CMAKE_SOURCE_DIR}/include/gtirb_pprinter/StringUtils.hpp
     ${CMAKE_BINARY_DIR}/include/gtirb_pprinter/version.h
     ${CMAKE_SOURCE_DIR}/include/gtirb_pprinter/MasmPrettyPrinter.hpp
+    ${CMAKE_SOURCE_DIR}/include/gtirb_pprinter/EuroAsmPrettyPrinter.hpp
     ${CMAKE_SOURCE_DIR}/include/gtirb_pprinter/PeBinaryPrinter.hpp
     ${CMAKE_SOURCE_DIR}/include/gtirb_pprinter/PePrettyPrinter.hpp
     ${CMAKE_SOURCE_DIR}/include/gtirb_pprinter/Mips32PrettyPrinter.hpp)
@@ -44,6 +45,8 @@ set(${PROJECT_NAME}_SRC
     StringUtils.cpp
     Syntax.cpp
     MasmPrettyPrinter.cpp
+    EuroAsmPrettyPrinter.cpp
+    EuroAsmTranslator.cpp
     PeBinaryPrinter.cpp
     PePrettyPrinter.cpp
     Mips32PrettyPrinter.cpp)

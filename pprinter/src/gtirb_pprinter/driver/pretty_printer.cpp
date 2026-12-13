@@ -158,7 +158,7 @@ int main(int argc, char** argv) {
                      "The format of the target binary object: elf, pe, or raw");
   desc.add_options()("syntax,s", po::value<std::string>(),
                      "The syntax of the assembly file to generate: "
-                     "arm, arm64, att, intel, masm, mips32");
+                     "arm, arm64, att, euroasm, intel, masm, mips32");
   desc.add_options()("layout,l", "Layout code and data in memory to "
                                  "avoid overlap");
   desc.add_options()(
@@ -382,10 +382,13 @@ int main(int argc, char** argv) {
           ? vm["format"].as<std::string>()
           : gtirb_pprint::getModuleFileFormat(*ir->modules().begin());
   const std::string& isa = gtirb_pprint::getModuleISA(*ir->modules().begin());
-  const std::string& syntax =
+  std::string syntax =
       vm.count("syntax")
           ? vm["syntax"].as<std::string>()
           : gtirb_pprint::getDefaultSyntax(format, isa, LstMode).value_or("");
+  // Binary printing assembles with ml64/link, so it needs MASM source.
+  if (!vm.count("syntax") && vm.count("binary") && syntax == "euroasm")
+    syntax = "masm";
   auto target = std::make_tuple(format, isa, syntax);
   if (gtirb_pprint::getRegisteredTargets().count(target) == 0) {
     LOG_ERROR << "Unsupported combination: format \"" << format << "\" ISA \""

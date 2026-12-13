@@ -277,10 +277,31 @@ invalid(From,"propagate from invalid"):-
         pc_relative_call(From,To)
     ).
 
+/**
+PE import thunk: `jmp [IAT entry]`. Some linkers/assemblers (e.g. EuroAssembler)
+place these stubs inside the import data directory, which would otherwise be
+reported as a known data region and invalidate every caller.
+*/
+.decl pe_import_thunk(EA:address)
+
+pe_import_thunk(EA):-
+    binary_format("PE"),
+    instruction_get_operation(EA,"JMP"),
+    instruction_get_op(EA,_,Op),
+    op_indirect_mapped(Op,"NONE","NONE","NONE",_,Offset,_),
+    pe_import_entry(as(Offset,address),_,_,_).
+
+pe_import_thunk(EA):-
+    binary_format("PE"),
+    instruction_get_operation(EA,"JMP"),
+    pc_relative_operand(EA,_,Dest),
+    pe_import_entry(Dest,_,_,_).
+
 invalid(EA,"known data region"):-
     data_region(Begin,Size),
     instruction(EA,_,_,_,_,_,_,_,_,_),
-    Size > 0, EA >= Begin, EA < (Begin + Size).
+    Size > 0, EA >= Begin, EA < (Begin + Size),
+    !pe_import_thunk(EA).
 
 // It is unlikely that EA is a valid instruction if the dest op is zero.
 invalid(EA,"mips-zero_dest_op"):-

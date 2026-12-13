@@ -103,3 +103,20 @@ Verified 2026-12-12 with a Rust "Hello, world!" exe (rebuilt exe prints the same
 - link flags: `/ENTRY:__EntryPoint` (symbol always emitted by the pprinter), `/SUBSYSTEM:CONSOLE`.
 `scripts\collect.ps1` now only removes build products (dlls, ddisasm/gtirb-pprinter/gtirb-compare/souffle/mcpp .exe) in `bin\release`, so user files survive.
 In batch files avoid `%ProgramFiles(x86)%` inside `for /f (...)`: the `)` breaks the parse (use pushd to the folder instead).
+
+## EuroAssembler output (pprinter, syntax `euroasm`)
+- `gtirb-pprinter x.gtirb --asm x.asm` now defaults to `euroasm` for PE; `--syntax masm` keeps the MASM output (`--binary` forces masm unless `--syntax` given).
+- Implementation: `pprinter/src/gtirb_pprinter/EuroAsmPrettyPrinter.cpp` renders MASM via MasmPrettyPrinter and passes it through `EuroAsmTranslator.cpp` (text-to-text, line based). Imports come from `ImportEntries`; image base fixed 0x400000; CONST merged into `.text` (cross-section label differences are illegal in EuroAssembler); `__ImageBase` -> `__TextStart-1000h`; `call/jmp __imp_X` -> `CALL X`.
+- Verified: example.exe -> euroasm.exe -> exe prints "Hello, world!". Standalone test: `bin\release\ea\t_main.cpp` + translator sources, build with g++.
+
+### EuroAsm translator: things the original PE needs that EuroAssembler does not copy
+- TLS directory (thread_local data, `_tls_index`, callbacks): regenerated at the end of the output as
+  `[.tls] SEGMENT PURPOSE=TLS` from the `TLS_TABLE` entry of `peDataDirectories` (`EuroAsmPrettyPrinter::readTlsDirectory`).
+  Without it Rust `thread::current()` hits `UD2`.
+- MASM segment `_FPTABLE` is emitted as its own section `[.fptable]`: the UCRT calls VirtualProtect on its page,
+  so it must not share a page with ordinary `.data`.
+- `MOVZX/MOVSX r,SPL|BPL|SIL|DIL`: EuroAssembler drops the REX prefix (assembles BH/CH/DH/..), so the bytes are emitted with `DB`.
+- `CVTSI2SS/SD xmm,[mem]` needs `,DATA=D|Q`, otherwise EuroAssembler emits no code at all.
+- `IMAGEREL x` inside operands becomes `RVA#x`; header has `FMA=ENABLED, AMD=ENABLED`.
+- Not reproduced: `.rsrc`, load config directory, unwind-info prolog sizes when EuroAssembler picks shorter encodings.
+- Debug helper: `bin\release\ea\dbgx.ps1 <exe>` (PowerShell mini debugger: prints exception, registers, return addresses).

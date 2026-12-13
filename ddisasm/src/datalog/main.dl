@@ -818,6 +818,17 @@ NOTE: Currently, we define pc_relative_operand only for X64.
 */
 .decl pc_relative_operand(EA:address,Index:operand_index,Dest:address)
 
+/**
+The displacement field of operand 'Index' of the instruction at 'EA' carries
+a relocation.
+*/
+.decl pe_displacement_has_relocation(EA:address,Index:operand_index)
+
+pe_displacement_has_relocation(EA,Index):-
+    binary_format("PE"),
+    instruction_displacement_offset(EA,Index,Offset,_),
+    relocation(EA+Offset,_,_,_,_,_,_).
+
 pc_relative_operand(EA,Index,Dest):-
     binary_isa("X64"),
     instruction_get_op(EA,Index,Op),
@@ -825,7 +836,15 @@ pc_relative_operand(EA,Index,Dest):-
     arch.pc_reg(Reg),
     next(EA,EANext),
     Dest = as(as(EANext,number)+Offset,address),
-    !instruction_has_relocation(EA,_).
+    (
+        !binary_format("PE"),
+        !instruction_has_relocation(EA,_)
+        ;
+        // PE: a base relocation on the *immediate* (e.g. `mov [rip+x],OFFSET y`)
+        // must not prevent symbolizing the RIP-relative displacement.
+        binary_format("PE"),
+        !pe_displacement_has_relocation(EA,Index)
+    ).
 
 pc_relative_operand(EA,Index,Dest):-
     binary_isa("X64"),
