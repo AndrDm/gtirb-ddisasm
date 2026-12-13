@@ -74,7 +74,7 @@ The raw `example.s` does not assemble as it is. `disasm.cmd` prepares it (`fix_m
 
 1. `fix_masm.ps1 example.s example_masm.s 400000` writes `example_masm.s`:
    - the `CONST` segment is merged into `_TEXT` (`ml64` rejects `DWORD label_in_code - label_in_table` across segments)
-   - the `api-ms-win-*` / `VCRUNTIME140` `INCLUDELIB` lines are removed (no such libraries in the SDK)
+   - all `INCLUDELIB` lines are removed (`bcryptprimitives.lib`, `api-ms-win-*.lib` ... are not in the SDK; the needed import libraries are generated in step 3)
    - only one class name per segment (`'CODE' 'DATA'` -> `'CODE'`, otherwise error A2015)
    - for images based below 4 GB (e.g. EuroAssembler-built exes at 0x400000), 64-bit operands with an address (`cmp r64,OFFSET sym`, `push OFFSET sym`: A2084/A2070) become raw bytes + `DD IMAGEREL sym + base`, and `mov QWORD PTR [m],OFFSET sym` becomes two DWORD moves. The file then ends with `; FIXBASE` and is linked with `/BASE:0x400000 /FIXED`.
 2. `ml64 /c example_masm.s` -> `example_masm.obj`
